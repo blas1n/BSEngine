@@ -3615,11 +3615,11 @@ fn bench_rt_reflections() {
             * Mat4::look_at_rh(eye, Vec3::new(0.0, 1.5, -3.0), Vec3::Y);
         let input = room.input();
         room.s.run(&input, 6);
-        if rt.is_some() {
+        if let Some(rt) = rt {
             room.s.run_reflected(&input, 10);
             assert_eq!(
                 room.s.scene.surface.rt_reflection_trace_size(),
-                Some(if rt.unwrap().full_resolution {
+                Some(if rt.full_resolution {
                     (1920, 1080)
                 } else {
                     (960, 540)

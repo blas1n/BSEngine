@@ -1605,7 +1605,7 @@ mod tests {
         let mut app = new_app();
         super::register_gameplay_reflect_types(&mut app);
         // What the runtime's plugins register beyond the shared list --
-        // `TerrainPlugin`, `PhysicsPlugin`, `AudioPlugin` -- without building
+        // `TerrainPlugin`, `PhysicsPlugin`, `AudioPlugin`, `RenderPlugin` -- without building
         // the plugins themselves, which want a renderer and an audio device.
         // A shipped scene that names a type missing here fails below as "not
         // registered", loudly, so this list cannot go stale quietly.
@@ -1614,6 +1614,10 @@ mod tests {
         app.register_type::<bsengine_audio::AudioListener>();
         app.register_type::<bsengine_audio::AudioEmitter>();
         app.register_type::<bsengine_audio::AudioOcclusion>();
+        // `RenderPlugin`'s, for games/gi-demo's camera (the type lives in
+        // `bsengine_core`; the plugin registers it with the other camera
+        // effects it feeds the renderer).
+        app.register_type::<bsengine_core::RayTracedReflections>();
         let registry = app
             .world()
             .resource::<bevy_ecs::reflect::AppTypeRegistry>()

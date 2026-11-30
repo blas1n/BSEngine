@@ -844,6 +844,75 @@ mod tests {
         assert_eq!(buried, 16, "premise: the first layer is inside");
     }
 
+    /// A probe too near a surface moves away from it, toward the most open
+    /// direction -- under an open sky, a ray that hit nothing, which the
+    /// update records as a front face very far off. One wall facing +x at
+    /// x = 0, the probes 0.3 apart from x = 0.05: the first layer is nearer
+    /// than a quarter spacing (0.075) and moves off the wall; the rest, 0.35
+    /// and more away, stay. (Counting only the rays that hit, every candidate
+    /// for "most open" is on the wall itself, toward the probe's nearest
+    /// surface, and the probe stays where it leaks the wall's own light.)
+    #[test]
+    fn a_probe_too_near_a_surface_moves_toward_the_open_sky() {
+        let wall: Vec<BakeTriangle> = {
+            let p = [
+                Vec3::new(0.0, -5.0, -5.0),
+                Vec3::new(0.0, 5.0, -5.0),
+                Vec3::new(0.0, 5.0, 5.0),
+                Vec3::new(0.0, -5.0, 5.0),
+            ];
+            [[0, 1, 2], [0, 2, 3]]
+                .map(|[a, b, c]| BakeTriangle {
+                    positions: [p[a], p[b], p[c]],
+                    normals: [Vec3::X; 3],
+                    uv2: [glam::Vec2::ZERO; 3],
+                    albedo: Vec3::splat(0.5),
+                    emissive: Vec3::ZERO,
+                    renderer: 0,
+                })
+                .to_vec()
+        };
+        let layout = BrickLayout::build(
+            &BrickSettings {
+                origin: Vec3::new(0.05, 0.0, 0.0),
+                extent: Vec3::splat(0.9),
+                min_spacing: 0.3,
+                max_spacing: 0.3,
+                max_probes: 4096,
+                max_bricks: 512,
+            },
+            &[],
+        );
+        let baked = bake_probes(
+            &BakeInput {
+                triangles: &wall,
+                renderers: &[RendererInfo {
+                    resolution_scale: 1.0,
+                }],
+                lights: &[],
+                sky: &Sky::Uniform(Vec3::ONE),
+            },
+            layout,
+            &ProbeBakeSettings {
+                rays: 64,
+                bounces: 1,
+                seed: 1,
+                relocation: true,
+            },
+        );
+        for (i, (q, p)) in baked.layout.probes.iter().zip(&baked.probes).enumerate() {
+            if q.position.x < 0.1 {
+                assert!(
+                    p.offset.x > 0.0 && p.offset.abs().cmple(Vec3::splat(0.45 * 0.3)).all(),
+                    "probe {i}, 0.05 off the wall, moved away from it: {}",
+                    p.offset
+                );
+            } else {
+                assert_eq!(p.offset, Vec3::ZERO, "probe {i}, clear of the wall");
+            }
+        }
+    }
+
     /// The offsets travel with the file, and a file baked before them (the
     /// first version, no offsets) still loads, every probe on its lattice
     /// point -- where it was traced from.

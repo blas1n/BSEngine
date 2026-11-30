@@ -1581,14 +1581,19 @@ fn furnace_room() -> GiScene {
     s
 }
 
-fn whole_back_wall(relocation: bool) -> Vec<f32> {
-    let mut s = furnace_room();
+/// The camera [`whole_back_wall`] looks at the furnace room's back wall with.
+fn facing_the_back_wall(s: &mut GiScene) {
     let eye = Vec3::new(0.0, 0.0, 6.2);
     s.scene.camera = (
         Mat4::perspective_rh(1.2, 1.0, 0.05, 50.0)
             * Mat4::look_at_rh(eye, Vec3::new(0.0, 0.0, 0.0), Vec3::Y),
         eye,
     );
+}
+
+fn whole_back_wall(relocation: bool) -> Vec<f32> {
+    let mut s = furnace_room();
+    facing_the_back_wall(&mut s);
     let volume = ProbeVolumeParams {
         origin: Vec3::new(-3.1, -3.1, 0.4),
         extent: Vec3::new(6.2, 6.2, 6.2),
@@ -1600,6 +1605,12 @@ fn whole_back_wall(relocation: bool) -> Vec<f32> {
         .surface
         .set_realtime_gi_relocation_for_testing(relocation);
     s.run(&input, 32);
+    back_wall_rings(&s)
+}
+
+/// The back wall's pixels (red channel) of the last frame, as the mean of
+/// each ring 1 to 8 pixels in from its edge and of everything further in.
+fn back_wall_rings(s: &GiScene) -> Vec<f32> {
     let pixels = s.scene.surface.read_pixels().expect("offscreen readback");
     // The wall's pixels by distance from its edge, in pixels: the mean of
     // each ring, 1 to 8 pixels in, and of everything further in.
@@ -2197,6 +2208,7 @@ fn baked_bricks_shade_as_the_realtime_bricks_do() {
             rays: 256,
             bounces: 30,
             seed: 0,
+            relocation: true,
         },
     );
     s.scene
@@ -2312,6 +2324,175 @@ fn an_adaptive_layout_past_the_buffer_grows_it() {
     }
 }
 
+/// The furnace room's probes at adaptive spacing 1.0 to 1.5 -- the layer on
+/// the volume's boundary 0.1 behind every wall, as in games/gi-demo -- baked
+/// on the CPU, relocated or not.
+fn baked_furnace_room(relocation: bool, bounces: u32) -> bsengine_bake::probe_bake::BakedProbes {
+    let tris = furnace_room_triangles();
+    let layout = bsengine_bake::probe_bricks::BrickLayout::build(
+        &bsengine_bake::probe_bricks::BrickSettings {
+            origin: Vec3::new(-3.1, -3.1, 0.4),
+            extent: Vec3::splat(6.2),
+            min_spacing: 1.0,
+            max_spacing: 1.5,
+            max_probes: bsengine_core::MAX_ADAPTIVE_PROBES,
+            max_bricks: bsengine_core::MAX_PROBE_BRICKS,
+        },
+        &tris.iter().map(|t| t.positions).collect::<Vec<_>>(),
+    );
+    bsengine_bake::probe_bake::bake_probes(
+        &bsengine_bake::BakeInput {
+            triangles: &tris,
+            renderers: &[bsengine_bake::RendererInfo {
+                resolution_scale: 1.0,
+            }],
+            lights: &[],
+            sky: &bsengine_bake::Sky::Uniform(Vec3::ZERO),
+        },
+        layout,
+        &bsengine_bake::probe_bake::ProbeBakeSettings {
+            rays: 256,
+            bounces,
+            seed: 0,
+            relocation,
+        },
+    )
+}
+
+/// The bake moves probes where the realtime update moves them: in the
+/// furnace room, every probe the update moves over 40 frames the bake moves
+/// too, every probe it leaves the bake leaves, and each to within a quarter
+/// spacing of where the update put it -- the two apply one rule, and a probe
+/// baked elsewhere would shade differently from the same volume left
+/// realtime. Not to the same bits: the rule settles a probe a quarter
+/// spacing from the nearest surface by halving the gap each step, and in the
+/// update a rounding below that quarter, many frames on, kicks it into the
+/// "too near" branch and on to another such place (measured: probe 133 sat
+/// exactly where the bake stops for frames 9 to 14, then moved 0.1 and
+/// settled again). The bake stops at the first. Either place is in front of
+/// the wall, at the distance the rule asks for.
+///
+/// And the upload hands shading those offsets: the grid holds them after it.
+#[test]
+fn baked_probes_are_moved_where_the_update_moves_them() {
+    let volume = ProbeVolumeParams {
+        origin: Vec3::new(-3.1, -3.1, 0.4),
+        extent: Vec3::splat(6.2),
+        resolution: [2, 2, 2],
+    };
+    let mut s = furnace_room();
+    let input = adaptive(s.input(volume, 0.5, 1 << 20), 1.0, 1.5);
+    s.run(&input, 40);
+    let layout = s.scene.surface.realtime_gi_bricks_for_testing().unwrap();
+    let realtime = s.scene.surface.read_probe_grid_for_testing().offsets;
+
+    let baked = baked_furnace_room(true, 1);
+    assert_eq!(
+        baked.layout.probes, layout.probes,
+        "premise: the bake's layout is the update's"
+    );
+    let moved = baked
+        .probes
+        .iter()
+        .filter(|p| p.offset != Vec3::ZERO)
+        .count();
+    assert!(
+        moved >= baked.probes.len() / 4,
+        "premise: the boundary probes moved ({moved} of {})",
+        baked.probes.len()
+    );
+    let mut same = 0;
+    for (i, p) in baked.probes.iter().enumerate() {
+        let r = Vec3::from_slice(&realtime[i][..3]);
+        let quarter = 0.25 * baked.layout.probes[i].spacing.min_element();
+        assert_eq!(
+            p.offset == Vec3::ZERO,
+            r == Vec3::ZERO,
+            "probe {i}: moved by one and not the other: baked {} against realtime {r}",
+            p.offset
+        );
+        assert!(
+            (p.offset - r).length() <= quarter,
+            "probe {i}: baked {} against realtime {r}",
+            p.offset
+        );
+        if (p.offset - r).length() < 1e-3 {
+            same += 1;
+        }
+    }
+    // Most land on the very spot; a few took the hop described above.
+    assert!(
+        same * 10 >= baked.probes.len() * 9,
+        "{same} of {} probes where the update put them",
+        baked.probes.len()
+    );
+
+    let offsets: Vec<Vec3> = baked.probes.iter().map(|p| p.offset).collect();
+    let mut s = furnace_room();
+    s.scene
+        .surface
+        .set_baked_probe_bricks(Some(std::sync::Arc::new(baked)));
+    s.scene.render(None).expect("the frame renders");
+    assert!(s.scene.surface.has_baked_probe_bricks());
+    let grid = s.scene.surface.read_probe_grid_for_testing();
+    for (i, o) in offsets.iter().enumerate() {
+        assert_eq!(
+            Vec3::from_slice(&grid.offsets[i][..3]),
+            *o,
+            "probe {i}'s offset, uploaded"
+        );
+    }
+}
+
+/// What the offsets are for, seen on screen: the furnace room's back wall,
+/// lit by baked bricks, matches the same bricks left realtime ring by ring
+/// from its edge in (measured within 1 level), as
+/// `a_closed_room_is_lit_evenly_to_its_edges` holds the realtime ones to.
+/// Baked where the bricks put them -- the boundary layer 0.1 behind the walls
+/// -- those probes saw only back faces, visibility drops them, and the ring
+/// one pixel in from the edge reads 33 below the realtime wall's (the
+/// premise). Relocated, they are baked in front of the walls and shading
+/// finds them there. (Neither is flat to the edge at this spacing, 1.0 to
+/// 1.5: that is the volume's resolution, the same with the update.)
+#[test]
+fn a_baked_closed_room_is_lit_evenly_to_its_edges() {
+    let rings = |relocation: bool| {
+        let mut s = furnace_room();
+        facing_the_back_wall(&mut s);
+        s.scene
+            .surface
+            .set_baked_probe_bricks(Some(std::sync::Arc::new(baked_furnace_room(relocation, 8))));
+        s.scene.render(None).expect("the frame renders");
+        assert!(s.scene.surface.has_baked_probe_bricks());
+        back_wall_rings(&s)
+    };
+    let fixed = rings(false);
+    let moved = rings(true);
+    let realtime = {
+        let mut s = furnace_room();
+        facing_the_back_wall(&mut s);
+        let volume = ProbeVolumeParams {
+            origin: Vec3::new(-3.1, -3.1, 0.4),
+            extent: Vec3::splat(6.2),
+            resolution: [2, 2, 2],
+        };
+        let input = adaptive(s.input(volume, 0.5, 1 << 20), 1.0, 1.5);
+        s.run(&input, 40);
+        back_wall_rings(&s)
+    };
+    assert!(
+        fixed[1] < realtime[1] - 20.0,
+        "premise: baked on their lattice points, the wall's edge is darker: {fixed:.1?} against {realtime:.1?}"
+    );
+    assert!(
+        moved
+            .iter()
+            .zip(&realtime)
+            .all(|(b, r)| (b - r).abs() <= 3.0),
+        "baked where relocation moved them, the wall is the realtime one: {moved:.1?} against {realtime:.1?}"
+    );
+}
+
 /// Baked bricks past the buffer grow it too, on upload, and land whole:
 /// the probes past the old limit hold what the bake wrote for them.
 #[test]
@@ -2348,6 +2529,7 @@ fn baked_bricks_past_the_buffer_grow_it() {
             rays: 64,
             bounces: 2,
             seed: 0,
+            relocation: true,
         },
     );
     let n = baked.probes.len();

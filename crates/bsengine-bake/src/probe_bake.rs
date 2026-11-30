@@ -15,6 +15,16 @@
 //! The file holds the layout too (`BrickLayout`): the bricks were cut around
 //! the geometry as it was when baked, and the probes are only meaningful where
 //! they were.
+//!
+//! Before it traces, each probe is relocated by the update's rule (DDGI's,
+//! `realtime_gi`'s `relocate`, term for term): one inside geometry moves out
+//! through the nearest back face, one too near a surface moves away from it,
+//! within 0.45 of its spacing. The update applies the rule once a frame and
+//! lets it settle over frames; the bake applies it until it settles. The
+//! offset is written with the probe, and shading reads it as it reads a
+//! realtime probe's -- moved probe, moved weights -- so a probe the bricks
+//! put inside a wall gives light rather than nothing. Unity's Adaptive Probe
+//! Volumes do the same at bake time ("Virtual Offset").
 
 use crate::probe_bricks::{Brick, BrickLayout, Probe};
 use crate::sample::Rng;
@@ -36,15 +46,23 @@ pub struct ProbeBakeSettings {
     /// Bounces after the first hit, as the lightmap bake counts them.
     pub bounces: u32,
     pub seed: u64,
+    /// Whether probes are moved out of geometry before they trace (see the
+    /// module's documentation). `--bake` always relocates, as the realtime
+    /// update always does; off is how a test sees what it adds.
+    pub relocation: bool,
 }
 
 /// One baked probe: nine radiance SH coefficients, and per moment texel the
 /// mean distance to what it saw that way and its mean square, as two f16
-/// (`pack2x16float`'s layout, the mean in the low half).
+/// (`pack2x16float`'s layout, the mean in the low half). Both were traced
+/// from the probe's lattice point plus `offset`, where relocation moved it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BakedProbe {
     pub sh: [Vec3; 9],
     pub moments: Vec<u32>,
+    /// Where relocation moved the probe from its lattice point; zero for one
+    /// it left there (and for every probe of a file baked before relocation).
+    pub offset: Vec3,
 }
 
 /// A volume's layout and its baked probes, one per layout probe.
@@ -90,7 +108,22 @@ pub fn bake_probes(
     #[cfg(not(feature = "native"))]
     let probes = layout.probes.iter().enumerate();
     let baked = probes
-        .map(|(i, p)| bake_one(&world, p, i as u64, settings.seed, &directions, &texels))
+        .map(|(i, p)| {
+            let offset = if settings.relocation {
+                relocate(&world, p)
+            } else {
+                Vec3::ZERO
+            };
+            bake_one(
+                &world,
+                p,
+                offset,
+                i as u64,
+                settings.seed,
+                &directions,
+                &texels,
+            )
+        })
         .collect();
     BakedProbes {
         layout,
@@ -98,9 +131,98 @@ pub fn bake_probes(
     }
 }
 
+/// The update's fixed relocation rays: as many, and the same set.
+const RELOCATE_RAYS: u32 = 32;
+/// More than a quarter of them on back faces: the probe is inside something.
+const INSIDE_BACKFACES: u32 = 8;
+/// What the update records for a fixed ray that hit nothing.
+const RELOCATE_MISS: f32 = 1.0e30;
+/// How many times the rule is applied at most. The update applies it once a
+/// frame, from where the last frame left the probe: a probe inside a wall
+/// leaves it in one step, overshoots, and then closes on a quarter spacing
+/// from the nearest surface by a fixed fraction of the gap each step -- to
+/// the last bit within about 14 (measured on the furnace room's boundary
+/// probes, against the update frame by frame). The bake stops as soon as a
+/// step changes nothing; a probe still moving after this many is left where
+/// it got to, which is where the update would be after as many frames.
+const RELOCATE_STEPS: u32 = 32;
+
+/// Where `probe` ends up, as an offset from its lattice point, under the
+/// update's relocation rule applied until it stops moving.
+fn relocate(world: &World, probe: &Probe) -> Vec3 {
+    let mut offset = Vec3::ZERO;
+    for _ in 0..RELOCATE_STEPS {
+        let moved = relocate_step(world, probe.position + offset, offset, probe.spacing);
+        if moved == offset {
+            break;
+        }
+        offset = moved;
+    }
+    offset
+}
+
+/// One application of `realtime_gi`'s `relocate`, term for term: from the
+/// fixed rays traced at `p`, the probe's next offset given its current one,
+/// `old`. Any difference between the two is a baked probe that settles
+/// somewhere the update would not put it.
+fn relocate_step(world: &World, p: Vec3, old: Vec3, spacing: Vec3) -> Vec3 {
+    let near = 0.25 * spacing.min_element();
+    let mut backfaces = 0u32;
+    let (mut closest_back, mut closest_back_dir) = (RELOCATE_MISS, Vec3::ZERO);
+    let (mut closest_front, mut closest_front_dir) = (RELOCATE_MISS, Vec3::ZERO);
+    let (mut farthest_front, mut farthest_front_dir) = (0.0f32, Vec3::ZERO);
+    for j in 0..RELOCATE_RAYS {
+        let d = fibonacci(j, RELOCATE_RAYS);
+        // A miss counts as a front face very far off, as the update records
+        // it (`RELOCATE_MISS`): it is then the most open direction, the one a
+        // probe too near a surface moves along.
+        let (t, back) = match world.bvh.closest(p, d, f32::INFINITY) {
+            Some(hit) => (hit.t, world.faces_away(hit.triangle, d)),
+            None => (RELOCATE_MISS, false),
+        };
+        if back {
+            backfaces += 1;
+            if t < closest_back {
+                closest_back = t;
+                closest_back_dir = d;
+            }
+        } else {
+            if t < closest_front {
+                closest_front = t;
+                closest_front_dir = d;
+            }
+            if t > farthest_front {
+                farthest_front = t;
+                farthest_front_dir = d;
+            }
+        }
+    }
+    let mut full = old;
+    if backfaces > INSIDE_BACKFACES {
+        full = old + closest_back_dir * (closest_back + 0.5 * near);
+    } else if closest_front < near {
+        // Away, toward the most open direction -- unless that is back toward
+        // the surface it is too near.
+        if closest_front_dir.dot(farthest_front_dir) <= 0.0 {
+            full = old + farthest_front_dir * farthest_front.min(near);
+        }
+    } else if closest_front > near {
+        let back = (closest_front - near).min(old.length());
+        if back > 0.0 {
+            full = old - old.normalize() * back;
+        }
+    }
+    if full.abs().cmplt(0.45 * spacing).all() {
+        full
+    } else {
+        old
+    }
+}
+
 fn bake_one(
     world: &World,
     probe: &Probe,
+    offset: Vec3,
     index: u64,
     seed: u64,
     directions: &[Vec3],
@@ -112,7 +234,7 @@ fn bake_one(
     let mut sh = [Vec3::ZERO; 9];
     let mut hits = Vec::with_capacity(directions.len());
     for &d in directions {
-        let (l, t) = world.probe_ray(probe.position, d, &mut rng);
+        let (l, t) = world.probe_ray(probe.position + offset, d, &mut rng);
         for (c, y) in sh.iter_mut().zip(sh_basis(d)) {
             *c += l * y;
         }
@@ -146,7 +268,11 @@ fn bake_one(
             u32::from(f16_bits(mean)) | (u32::from(f16_bits(sq)) << 16)
         })
         .collect();
-    BakedProbe { sh, moments }
+    BakedProbe {
+        sh,
+        moments,
+        offset,
+    }
 }
 
 /// Point `i` of `n` on the sphere, evenly spread: `realtime_gi`'s
@@ -232,8 +358,13 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-/// The file's first bytes.
-const MAGIC: &[u8; 8] = b"BSPROBE1";
+/// The file's first bytes. Version 2 adds each probe's relocation offset
+/// after its moments.
+const MAGIC: &[u8; 8] = b"BSPROBE2";
+/// A file baked before relocation: read as every probe on its lattice point,
+/// which is what it was traced from -- loaded rather than refused, so a
+/// project's bake keeps working until it is baked again.
+const MAGIC_V1: &[u8; 8] = b"BSPROBE1";
 
 /// `probes` as the bytes `--bake` writes: little-endian throughout.
 pub fn encode(probes: &BakedProbes) -> Vec<u8> {
@@ -287,6 +418,9 @@ pub fn encode(probes: &BakedProbes) -> Vec<u8> {
         for &m in &p.moments {
             u(m, &mut out);
         }
+        for v in p.offset.to_array() {
+            f(v, &mut out);
+        }
     }
     out
 }
@@ -311,9 +445,15 @@ pub fn decode(bytes: &[u8]) -> Result<BakedProbes, String> {
             Ok(Vec3::new(self.f()?, self.f()?, self.f()?))
         }
     }
-    let rest = bytes
-        .strip_prefix(MAGIC.as_slice())
-        .ok_or("not a baked probe file (no BSPROBE1 header)")?;
+    let (rest, offsets) = match bytes.strip_prefix(MAGIC.as_slice()) {
+        Some(rest) => (rest, true),
+        None => (
+            bytes
+                .strip_prefix(MAGIC_V1.as_slice())
+                .ok_or("not a baked probe file (no BSPROBE2 or BSPROBE1 header)")?,
+            false,
+        ),
+    };
     let mut r = Reader(rest);
     let origin = r.v3()?;
     let extent = r.v3()?;
@@ -322,7 +462,8 @@ pub fn decode(bytes: &[u8]) -> Result<BakedProbes, String> {
     let flags = r.u()?;
     let (nodes, bricks, count) = (r.u()? as usize, r.u()? as usize, r.u()? as usize);
     // The counts bound every allocation below by what the file can hold.
-    if (nodes + bricks * 71 + count * (6 + 27 + MOMENT_TEXELS)) * 4 > bytes.len() {
+    let per_probe = 6 + 27 + MOMENT_TEXELS + if offsets { 3 } else { 0 };
+    if (nodes + bricks * 71 + count * per_probe) * 4 > bytes.len() {
         return Err("the probe file is shorter than its counts say".into());
     }
     let nodes = (0..nodes).map(|_| r.u()).collect::<Result<Vec<_>, _>>()?;
@@ -361,7 +502,12 @@ pub fn decode(bytes: &[u8]) -> Result<BakedProbes, String> {
         let moments = (0..MOMENT_TEXELS)
             .map(|_| r.u())
             .collect::<Result<Vec<_>, _>>()?;
-        baked.push(BakedProbe { sh, moments });
+        let offset = if offsets { r.v3()? } else { Vec3::ZERO };
+        baked.push(BakedProbe {
+            sh,
+            moments,
+            offset,
+        });
     }
     if !r.0.is_empty() {
         return Err(format!("{} bytes after the last probe", r.0.len()));
@@ -464,6 +610,7 @@ mod tests {
                 rays: 256,
                 bounces,
                 seed: 1,
+                relocation: true,
             },
         )
     }
@@ -574,6 +721,7 @@ mod tests {
                 rays: 256,
                 bounces: 2,
                 seed: 1,
+                relocation: true,
             },
         );
         let at = baked
@@ -602,6 +750,200 @@ mod tests {
             (mean - 0.2).abs() < 0.02,
             "the wall's back, 0.2 away: {mean}"
         );
+    }
+
+    /// A solid box -- its faces outward, the furnace's turned inside out --
+    /// from `lo` to `hi`.
+    fn solid(lo: Vec3, hi: Vec3) -> Vec<BakeTriangle> {
+        let mut out = furnace(0.0, 0.5);
+        for t in &mut out {
+            t.positions = t.positions.map(|p| lo + p * (hi - lo));
+            t.positions.swap(1, 2);
+            t.normals = t.normals.map(|n| -n);
+        }
+        out
+    }
+
+    /// A slab whose top is at x = 0.05 under an open white sky, and a brick
+    /// of probes 0.3 apart whose first layer (x = 0) is inside it, 0.05
+    /// below the top.
+    fn slab_probes(relocation: bool) -> BakedProbes {
+        let tris = solid(Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.05, 1.4, 1.4));
+        let layout = BrickLayout::build(
+            &BrickSettings {
+                origin: Vec3::ZERO,
+                extent: Vec3::splat(0.9),
+                min_spacing: 0.3,
+                max_spacing: 0.3,
+                max_probes: 4096,
+                max_bricks: 512,
+            },
+            &[],
+        );
+        bake_probes(
+            &BakeInput {
+                triangles: &tris,
+                renderers: &[RendererInfo {
+                    resolution_scale: 1.0,
+                }],
+                lights: &[],
+                sky: &Sky::Uniform(Vec3::ONE),
+            },
+            layout,
+            &ProbeBakeSettings {
+                rays: 256,
+                bounces: 1,
+                seed: 1,
+                relocation,
+            },
+        )
+    }
+
+    /// A probe the bricks put inside a solid gives nothing: every ray meets a
+    /// back face. Relocated, it moves out through the slab's top -- within
+    /// 0.45 of its spacing -- and is traced from there: facing the open sky
+    /// (+x) it reads the sky's 1, as the probes in the open do. The probes
+    /// already in the open, 0.25 or more from the slab, are not moved at all.
+    #[test]
+    fn a_probe_inside_a_solid_is_moved_out_and_traced_from_there() {
+        let fixed = slab_probes(false);
+        let moved = slab_probes(true);
+        assert_eq!(moved.probes.len(), 64, "premise: one brick");
+        let facing_sky = |p: &BakedProbe| irradiance(&p.sh, Vec3::X).x / std::f32::consts::PI;
+        let mut buried = 0;
+        for (i, (q, (f, m))) in moved
+            .layout
+            .probes
+            .iter()
+            .zip(fixed.probes.iter().zip(&moved.probes))
+            .enumerate()
+        {
+            if q.position.x < 0.05 {
+                buried += 1;
+                assert!(
+                    facing_sky(f) < 1e-4,
+                    "premise: probe {i}, inside the slab, is black where it was baked: {}",
+                    facing_sky(f)
+                );
+                let at = q.position + m.offset;
+                assert!(
+                    at.x > 0.05 && m.offset.abs().cmple(Vec3::splat(0.45 * 0.3)).all(),
+                    "probe {i} moved out through the top, within its cell: {}",
+                    m.offset
+                );
+                assert!(
+                    facing_sky(m) > 0.9,
+                    "probe {i}, moved out, sees the sky: {}",
+                    facing_sky(m)
+                );
+            } else {
+                assert_eq!(m.offset, Vec3::ZERO, "probe {i}, in the open, stays put");
+                assert_eq!(m, f, "and bakes exactly as without relocation");
+            }
+        }
+        assert_eq!(buried, 16, "premise: the first layer is inside");
+    }
+
+    /// A probe too near a surface moves away from it, toward the most open
+    /// direction -- under an open sky, a ray that hit nothing, which the
+    /// update records as a front face very far off. One wall facing +x at
+    /// x = 0, the probes 0.3 apart from x = 0.05: the first layer is nearer
+    /// than a quarter spacing (0.075) and moves off the wall; the rest, 0.35
+    /// and more away, stay. (Counting only the rays that hit, every candidate
+    /// for "most open" is on the wall itself, toward the probe's nearest
+    /// surface, and the probe stays where it leaks the wall's own light.)
+    #[test]
+    fn a_probe_too_near_a_surface_moves_toward_the_open_sky() {
+        let wall: Vec<BakeTriangle> = {
+            let p = [
+                Vec3::new(0.0, -5.0, -5.0),
+                Vec3::new(0.0, 5.0, -5.0),
+                Vec3::new(0.0, 5.0, 5.0),
+                Vec3::new(0.0, -5.0, 5.0),
+            ];
+            [[0, 1, 2], [0, 2, 3]]
+                .map(|[a, b, c]| BakeTriangle {
+                    positions: [p[a], p[b], p[c]],
+                    normals: [Vec3::X; 3],
+                    uv2: [glam::Vec2::ZERO; 3],
+                    albedo: Vec3::splat(0.5),
+                    emissive: Vec3::ZERO,
+                    renderer: 0,
+                })
+                .to_vec()
+        };
+        let layout = BrickLayout::build(
+            &BrickSettings {
+                origin: Vec3::new(0.05, 0.0, 0.0),
+                extent: Vec3::splat(0.9),
+                min_spacing: 0.3,
+                max_spacing: 0.3,
+                max_probes: 4096,
+                max_bricks: 512,
+            },
+            &[],
+        );
+        let baked = bake_probes(
+            &BakeInput {
+                triangles: &wall,
+                renderers: &[RendererInfo {
+                    resolution_scale: 1.0,
+                }],
+                lights: &[],
+                sky: &Sky::Uniform(Vec3::ONE),
+            },
+            layout,
+            &ProbeBakeSettings {
+                rays: 64,
+                bounces: 1,
+                seed: 1,
+                relocation: true,
+            },
+        );
+        for (i, (q, p)) in baked.layout.probes.iter().zip(&baked.probes).enumerate() {
+            if q.position.x < 0.1 {
+                assert!(
+                    p.offset.x > 0.0 && p.offset.abs().cmple(Vec3::splat(0.45 * 0.3)).all(),
+                    "probe {i}, 0.05 off the wall, moved away from it: {}",
+                    p.offset
+                );
+            } else {
+                assert_eq!(p.offset, Vec3::ZERO, "probe {i}, clear of the wall");
+            }
+        }
+    }
+
+    /// The offsets travel with the file, and a file baked before them (the
+    /// first version, no offsets) still loads, every probe on its lattice
+    /// point -- where it was traced from.
+    #[test]
+    fn the_file_holds_the_offsets_and_reads_the_version_before_them() {
+        let baked = slab_probes(true);
+        assert!(
+            baked.probes.iter().any(|p| p.offset != Vec3::ZERO),
+            "premise: some probe was moved"
+        );
+        assert_eq!(decode(&encode(&baked)).unwrap(), baked);
+        // Version 1: the same bytes without the offsets.
+        let unmoved = BakedProbes {
+            layout: baked.layout.clone(),
+            probes: baked
+                .probes
+                .iter()
+                .map(|p| BakedProbe {
+                    offset: Vec3::ZERO,
+                    ..p.clone()
+                })
+                .collect(),
+        };
+        let v2 = encode(&unmoved);
+        let header = v2.len() - unmoved.probes.len() * (27 + MOMENT_TEXELS + 3) * 4;
+        let mut v1 = b"BSPROBE1".to_vec();
+        v1.extend_from_slice(&v2[8..header]);
+        for chunk in v2[header..].chunks((27 + MOMENT_TEXELS + 3) * 4) {
+            v1.extend_from_slice(&chunk[..(27 + MOMENT_TEXELS) * 4]);
+        }
+        assert_eq!(decode(&v1).unwrap(), unmoved);
     }
 
     #[test]

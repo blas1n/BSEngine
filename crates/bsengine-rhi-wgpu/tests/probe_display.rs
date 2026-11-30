@@ -208,6 +208,7 @@ fn baked(
             BakedProbe {
                 sh,
                 moments: vec![0; MOMENT_TEXELS],
+                offset: Vec3::ZERO,
             }
         })
         .collect();

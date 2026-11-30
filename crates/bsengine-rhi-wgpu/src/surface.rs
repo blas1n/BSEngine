@@ -2556,7 +2556,8 @@ pub struct ProbeGridReadback {
     pub resolution: [u32; 3],
     pub coeffs: Vec<[[f32; 4]; crate::sh::SH_COEFF_COUNT]>,
     /// Per probe of the same half: `xyz` where relocation moved it from its
-    /// lattice point (`w` unused). All zero for a baked volume.
+    /// lattice point (`w` unused) -- by the update, or by the bake for baked
+    /// bricks. All zero for a grid baked by capture.
     pub offsets: Vec<[f32; 4]>,
     /// Per probe of the same half: its 256 moment texels, as packed
     /// (`pack2x16float`, the mean in the low half).

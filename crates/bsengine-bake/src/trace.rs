@@ -125,6 +125,19 @@ impl World<'_> {
         self.incoming(origin, dir, 1, rng)
     }
 
+    /// Whether a ray along `dir` meets triangle `triangle` from behind -- the
+    /// side its authored vertex normals do not face, which is the inside of
+    /// whatever it bounds. The same test `probe_ray` and `incoming` shade by.
+    pub fn faces_away(&self, triangle: u32, dir: Vec3) -> bool {
+        let tri = &self.triangles[triangle as usize];
+        let [a, b, c] = tri.positions;
+        let mut ng = (b - a).cross(c - a).normalize_or_zero();
+        if ng.dot(tri.normals[0] + tri.normals[1] + tri.normals[2]) < 0.0 {
+            ng = -ng;
+        }
+        ng.dot(dir) >= 0.0
+    }
+
     /// [`Self::radiance`] and how far the ray went: what a baked probe
     /// records, the radiance projected to SH and the distance into its
     /// visibility moments. A miss is the sky at infinity; a back face is

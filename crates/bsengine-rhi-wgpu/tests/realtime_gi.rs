@@ -3545,3 +3545,109 @@ fn a_reflection_does_not_spill_across_an_edge() {
         &row[23..41]
     );
 }
+
+/// Not a test: what ray-traced reflections cost at 1920 x 1080, for the PR.
+/// The mirror room with the mirror filling the view -- every pixel smooth
+/// enough to trace, the worst case -- the frame with and without them, a
+/// minute's worth of frames after the probes and the pass have warmed up.
+/// The realtime volume updates every frame in each, so the difference is
+/// the trace, the temporal and spatial passes and the composite.
+/// `cargo test --release -p bsengine-rhi-wgpu --test realtime_gi --
+/// --ignored --nocapture bench_rt_reflections` -- release, because a debug
+/// build's validation layers dominate any GPU timing (CLAUDE.md). Compare
+/// only runs on the same idle GPU (`bench_ssgi`: a game holding the GPU
+/// made the frame without SSGI read 42 ms instead of 5).
+/// On an RTX 3060 (2026-11-30, two runs within 5%): a mirror 0.83-0.87 ms,
+/// roughness 0.3 0.93-0.95 at half resolution, 2.08-2.14 at full. The
+/// spatial filter is 0.02 of that -- the trace is the cost, which is why
+/// half resolution is the default.
+#[test]
+#[ignore]
+fn bench_rt_reflections() {
+    let frames = 60u32;
+    let glossy = |r: f32| move |room: &mut MirrorRoom| room.mirror_roughness(r);
+    let mut times = Vec::new();
+    type Setup = Box<dyn Fn(&mut MirrorRoom)>;
+    let variants: [(
+        &str,
+        Option<bsengine_core::RayTracedReflections>,
+        bool,
+        Setup,
+    ); 5] = [
+        ("off", None, true, Box::new(|_: &mut MirrorRoom| {})),
+        (
+            "on, mirror",
+            Some(bsengine_core::RayTracedReflections::default()),
+            true,
+            Box::new(|_: &mut MirrorRoom| {}),
+        ),
+        (
+            "on, glossy 0.3",
+            Some(bsengine_core::RayTracedReflections::default()),
+            true,
+            Box::new(glossy(0.3)),
+        ),
+        (
+            "on, glossy 0.3, no spatial filter",
+            Some(bsengine_core::RayTracedReflections::default()),
+            false,
+            Box::new(glossy(0.3)),
+        ),
+        (
+            "on, glossy 0.3, full resolution",
+            Some(bsengine_core::RayTracedReflections {
+                full_resolution: true,
+                ..Default::default()
+            }),
+            true,
+            Box::new(glossy(0.3)),
+        ),
+    ];
+    for (label, rt, spatial, setup) in variants {
+        let mut room = MirrorRoom::new(Behind::Split, true, false);
+        setup(&mut room);
+        let surface = &mut room.s.scene.surface;
+        surface.resize(1920, 1080);
+        surface.set_rt_reflection_spatial_for_testing(spatial);
+        surface.set_ray_traced_reflections(rt);
+        let eye = room.s.scene.camera.1;
+        room.s.scene.camera.0 = Mat4::perspective_rh(1.0, 1920.0 / 1080.0, 0.05, 50.0)
+            * Mat4::look_at_rh(eye, Vec3::new(0.0, 1.5, -3.0), Vec3::Y);
+        let input = room.input();
+        room.s.run(&input, 6);
+        if rt.is_some() {
+            room.s.run_reflected(&input, 10);
+            assert_eq!(
+                room.s.scene.surface.rt_reflection_trace_size(),
+                Some(if rt.unwrap().full_resolution {
+                    (1920, 1080)
+                } else {
+                    (960, 540)
+                }),
+                "premise: the pass traces at the size it says"
+            );
+        }
+        let device = room.s.scene.surface.device_arc();
+        let traced = room.s.scene.surface.rt_reflection_frames();
+        let t = std::time::Instant::now();
+        for _ in 0..frames {
+            room.s.scene.surface.set_realtime_gi(Some(input.clone()));
+            room.s.scene.render(None).expect("the frame renders");
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        let ran = room.s.scene.surface.rt_reflection_frames() - traced;
+        eprintln!("rt reflections {label}: {ms:.2} ms/frame ({ran} frames traced)");
+        if rt.is_some() {
+            assert_eq!(ran, frames, "premise: every timed frame traced");
+        }
+        times.push(ms);
+    }
+    eprintln!(
+        "rt reflections cost at 1080p: mirror {:.2} ms, glossy {:.2} ({:.2} without the spatial filter, {:.2} at full resolution)",
+        times[1] - times[0],
+        times[2] - times[0],
+        times[3] - times[0],
+        times[4] - times[0]
+    );
+}

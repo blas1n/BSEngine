@@ -1,6 +1,6 @@
 (
     guid: "5f3f31bb-9d91-4591-8b0b-d5df575b14aa",
-    hash: "blake3:3664fafcef0b8b0e5c832fa2d96efc1eb492b432ebee4aee3ab466f1885d3d83",
-    size: Some(6034),
+    hash: "blake3:c3a87e9de1c03da988074a08b820c3131bd79f96bd461dbd14348801078b7694",
+    size: Some(7473),
     former_paths: [],
 )

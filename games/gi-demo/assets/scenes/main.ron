@@ -11,12 +11,20 @@
 // indirect shadow rolls with it.
 // There is no sky to speak of (the sun is black, its ambient near zero), so
 // every bit of light off the walls' unlit sides is bounce.
+// The square of polished metal on the floor shows the specular half: the
+// camera's `RayTracedReflections` trace its reflection through the same scene
+// the probes are traced through, so it mirrors the boulder, the rolling ball
+// and the walls' bounce as they are -- including the parts the screen does
+// not show, which screen-space reflections alone would leave to the sky.
 SceneDescriptor(entities: [
     EntityDescriptor(
         name: "Camera",
         camera: true,
         transform: Some((position: (0.0, 1.6, 7.5))),
         look_at: Some((0.0, 1.4, 0.0)),
+        components: [
+            ("bsengine_core::ray_traced_reflections::RayTracedReflections", "(enabled: true, intensity: 1.0, max_roughness: 0.4, max_distance: 50.0, full_resolution: false)"),
+        ],
     ),
     EntityDescriptor(
         name: "Sun",
@@ -36,6 +44,20 @@ SceneDescriptor(entities: [
         components: [
             ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)"),
             ("bsengine_core::material::Material", "(base_color: (0.75, 0.75, 0.75), metallic: 0.0, roughness: 0.9, emissive: (0.0, 0.0, 0.0), opacity: 1.0)"),
+        ],
+    ),
+    EntityDescriptor(
+        // Polished metal, a hair above the floor so the two never fight for
+        // a pixel's depth. Smooth enough to trace (roughness under the
+        // camera's `max_roughness`), not a perfect mirror: at 0.15 each pixel
+        // samples a lobe and the frames and the spatial filter settle it, so
+        // the reflection is the soft one of a polished floor.
+        name: "MetalTile",
+        primitive: Some(Plane),
+        transform: Some((position: (0.0, 0.01, 1.2), rotation: (0.0, 0.0, 0.0, 1.0), scale: (2.4, 1.0, 2.4))),
+        components: [
+            ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)"),
+            ("bsengine_core::material::Material", "(base_color: (0.9, 0.9, 0.9), metallic: 1.0, roughness: 0.15, emissive: (0.0, 0.0, 0.0), opacity: 1.0)"),
         ],
     ),
     EntityDescriptor(

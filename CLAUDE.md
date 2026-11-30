@@ -43,7 +43,12 @@ scripts, the first time). Copy the bits from the `.crate` tarballs
 Why the output used to live outside: `v8`'s build script makes a `gn_root`
 symlink when its source and its output are on different drives, which a
 normal Windows account may not do (`symlink_dir failed: Os { code: 1314 }`).
-With the source in `vendor/`, both are in this tree on every machine. Two
+With the source in `vendor/`, both are in this tree on every machine --
+*if the drive letter is spelt the same*: `v8`'s check compares path
+prefixes case-sensitively, so cargo started from a lowercase `e:\…` (VS
+Code's working directory, and a Git Bash `cd /e/…`) puts `target/` on
+"another drive" than the canonical `E:\…\vendor` and fails with
+`Failed to create symlink` (2026-11-30). `cd E:/…` first. Two
 build scripts still download at build time (into `target/`, never
 committed): `v8`'s prebuilt library (`RUSTY_V8_ARCHIVE` points it at a local
 copy) and `mach-dxcompiler-rs`'s static DXC.

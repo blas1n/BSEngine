@@ -2550,10 +2550,12 @@ pub(crate) fn probes_needed(layout: &bsengine_bake::probe_bricks::BrickLayout) -
 }
 
 /// Writes an adaptive volume's baked probes over the whole grid: zeroed, then
-/// the tables, every probe's SH and moments into the first half, and a header
-/// that shades from it with visibility -- what a realtime update leaves after
-/// it, without the update. No offsets: a baked probe stays on its lattice
-/// point.
+/// the tables, every probe's SH, moments and relocation offset into the
+/// first half, and a header that shades from it with visibility -- what a
+/// realtime update leaves after it, without the update. The offsets matter
+/// as much as the SH: the moments were recorded from the moved probe, so
+/// shading that looked for it on its lattice point would weigh it by
+/// distances measured from somewhere else.
 pub(crate) fn upload_baked(
     queue: &wgpu::Queue,
     buffer: &wgpu::Buffer,
@@ -2588,6 +2590,17 @@ pub(crate) fn upload_baked(
             buffer,
             PROBE_GRID_HEADER_SIZE + grid.moments_base() * 16,
             bytemuck::cast_slice(&moments),
+        );
+    }
+    let offsets: Vec<[f32; 4]> = probes
+        .iter()
+        .map(|p| p.offset.extend(0.0).to_array())
+        .collect();
+    if !offsets.is_empty() {
+        queue.write_buffer(
+            buffer,
+            PROBE_GRID_HEADER_SIZE + grid.offsets_base() * 16,
+            bytemuck::cast_slice(&offsets),
         );
     }
     let header = crate::surface::ProbeGridHeader {

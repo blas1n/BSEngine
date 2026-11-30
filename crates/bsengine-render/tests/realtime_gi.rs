@@ -311,6 +311,7 @@ fn baked_probes_reach_the_surface_and_hand_back_to_the_grid() {
             rays: 64,
             bounces: 1,
             seed: 0,
+            relocation: true,
         },
     );
     let file =

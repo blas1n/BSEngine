@@ -264,6 +264,9 @@ fn bake_probe_volume(
             rays: PROBE_RAYS,
             bounces: settings.trace.bounces,
             seed: settings.trace.seed,
+            // Always, as the realtime update always relocates: the bricks
+            // put probes inside walls, and a probe left there gives nothing.
+            relocation: true,
         },
     );
     tracing::info!(

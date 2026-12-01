@@ -7647,6 +7647,7 @@ impl WgpuSurface {
     ///
     /// Probes past [`bsengine_core::MAX_BAKED_PROBES`] are ignored, matching
     /// the capture array's fixed size.
+    #[allow(clippy::too_many_arguments)]
     fn capture_probes(
         &self,
         encoder: &mut wgpu::CommandEncoder,

@@ -862,3 +862,70 @@ fn a_thing_narrower_than_the_stride_is_reflected_whole() {
         runs[1]
     );
 }
+
+/// A terrain floor reflects on screen as a mesh floor does. The terrain draws
+/// its blended layers' normal and roughness into the reflections' prepass, so
+/// the trace starts from its pixels; before, it left them at "no surface" and
+/// a terrain level's ground reflected nothing on screen, however smooth its
+/// layers. Held to the same pixel as a mesh floor with the same texture and
+/// roughness (one smooth ORM layer: roughness 5/255), after the premise that
+/// turning the reflections on brings the red pillar into the terrain at all.
+#[test]
+fn a_smooth_terrain_floor_reflects_as_a_mesh_floor_does() {
+    let mut h = Harness::new();
+    let cube = h.cube();
+    let dark = h.two_colour_texture([40, 40, 40, 255], [40, 40, 40, 255]);
+    let layer0 = h.two_colour_texture([255, 0, 0, 0], [255, 0, 0, 0]);
+    let smooth = h.texture_with(
+        bsengine_core::TextureImportSettings {
+            srgb: false,
+            mipmaps: false,
+            ..Default::default()
+        },
+        1,
+        1,
+        &[255, 5, 0, 255],
+    );
+    let terrain = bsengine_rhi_wgpu::TerrainDrawCall::new(
+        cube,
+        glam::Mat4::from_scale(Vec3::new(20.0, 1.0, 20.0)),
+        [dark; 4],
+        layer0,
+    )
+    .with_orms([Some(smooth), None, None, None]);
+    let mesh_floor = || {
+        Draw::new(cube, Vec3::ZERO)
+            .scaled(Vec3::new(20.0, 1.0, 20.0), Vec3::ZERO)
+            .textured(dark)
+            .roughness(5.0 / 255.0)
+    };
+    let with = |ssr: Option<ScreenSpaceReflections>, terrain_floor: bool| Scene {
+        draws: if terrain_floor {
+            vec![pillar(cube)]
+        } else {
+            vec![mesh_floor(), pillar(cube)]
+        },
+        terrain: if terrain_floor {
+            vec![terrain]
+        } else {
+            Vec::new()
+        },
+        ..scene(cube, ssr)
+    };
+
+    let without = h.render(&with(None, true));
+    let on = Some(ScreenSpaceReflections::default());
+    let reflected = settled(&mut h, &with(on, true));
+    let (x, y) = (reflected.width / 2, reflection_row(reflected.height));
+    let (before, after) = (without.at(x, y), reflected.at(x, y));
+    assert!(
+        after[0] > before[0] + 4,
+        "the terrain in front of the red pillar picks up its reflection: \
+         {before:?} -> {after:?} at ({x}, {y})"
+    );
+    let mesh = settled(&mut h, &with(on, false)).at(x, y);
+    assert!(
+        (0..3).all(|c| (after[c] as i32 - mesh[c] as i32).abs() <= 1),
+        "the terrain reflects as the mesh floor does: {after:?} against {mesh:?}"
+    );
+}

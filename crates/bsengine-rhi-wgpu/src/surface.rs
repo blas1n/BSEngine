@@ -4140,6 +4140,8 @@ pub struct WgpuSurface {
     pipeline_layout: std::sync::Arc<wgpu::PipelineLayout>,
     terrain_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     terrain_pipeline_msaa: Option<std::sync::Arc<wgpu::RenderPipeline>>,
+    /// The terrain's [`Self::ssr_normal_pipeline`]: its own group 3.
+    terrain_ssr_normal_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     terrain_bgl: std::sync::Arc<wgpu::BindGroupLayout>,
     /// The terrain's layers, each kind as one array (`crate::terrain_layers`).
     terrain_layers: crate::terrain_layers::TerrainLayerArrays,
@@ -6706,6 +6708,28 @@ impl WgpuSurface {
             &terrain_pipeline_layout,
         );
         let terrain_pipeline = device.cached_render_pipeline(&terrain_desc);
+        // The terrain's part of the reflections' prepass: its blended layer
+        // normal and roughness, from the same `surface` its opaque pass
+        // shades with, and an empty group 2 as the mesh's prepass has.
+        // Without it the trace found no surface at a terrain pixel and the
+        // ground of a terrain level reflected nothing on screen, however
+        // smooth its layers were.
+        let terrain_ssr_normal_layout =
+            device.cached_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain ssr normal pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&camera_bgl),
+                    Some(&model_bgl),
+                    Some(&empty_bgl),
+                    Some(&terrain_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let terrain_ssr_normal_pipeline = device.cached_render_pipeline(&ssr_normal_desc(
+            "terrain ssr normal pipeline",
+            &terrain_shader,
+            &terrain_ssr_normal_layout,
+        ));
         let terrain_pipeline_msaa = crate::msaa::variant(&device, &terrain_desc, msaa_supported);
 
         let particles =
@@ -6854,6 +6878,7 @@ impl WgpuSurface {
             pipeline_layout,
             terrain_pipeline,
             terrain_pipeline_msaa,
+            terrain_ssr_normal_pipeline,
             terrain_bgl,
             terrain_layers,
             terrain_layer_flags: std::collections::HashMap::new(),
@@ -10003,11 +10028,11 @@ impl WgpuSurface {
             }
         }
         if ssr_on {
-            // The opaque meshes' normals and roughness on that depth, for the
-            // trace. Terrain and unlit custom-shaded draws are left at the
-            // clear -- no surface, no reflection -- as the trace treats a pixel
-            // with no normal. A lit custom shader says what its surface is,
-            // through its own pipeline, as it does in the opaque pass.
+            // The opaque meshes' and the terrain's normals and roughness on
+            // that depth, for the trace. Unlit custom-shaded draws are left at
+            // the clear -- no surface, no reflection -- as the trace treats a
+            // pixel with no normal. A lit custom shader says what its surface
+            // is, through its own pipeline, as it does in the opaque pass.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ssr normal prepass"),
                 color_attachments: &[
@@ -10065,6 +10090,25 @@ impl WgpuSurface {
                 let offset = (i as u64 * MODEL_STRIDE) as u32;
                 pass.set_bind_group(1, &self.model_bind_group, &[offset]);
                 pass.set_bind_group(3, tex_bg, &[]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(1, mesh.previous_vertex_buffer().slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+            // The terrain, with the slots and layer groups its opaque pass
+            // uses (`terrain_plan`, `terrain_bind_groups`), on the depth the
+            // depth prepass gave it.
+            pass.set_pipeline(&self.terrain_ssr_normal_pipeline);
+            for (&(i, slot), terrain_bg) in terrain_plan.iter().zip(&terrain_bind_groups) {
+                let Some(mesh) = registry.get(terrain_draw_calls[i].mesh_id) else {
+                    continue;
+                };
+                pass.set_bind_group(
+                    1,
+                    &self.model_bind_group,
+                    &[(slot as u64 * MODEL_STRIDE) as u32],
+                );
+                pass.set_bind_group(3, terrain_bg, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_vertex_buffer(1, mesh.previous_vertex_buffer().slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

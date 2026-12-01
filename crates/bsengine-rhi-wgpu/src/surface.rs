@@ -343,9 +343,9 @@ struct LightUniform {
     num_point_lights: u32,
     point_lights: array<PointLightEntry, 8>,
     num_spot_lights: u32,
-    // Two of the three spare floats that used to sit here. Both shaders read
-    // the *same* uniform buffer, so both must declare this struct identically
-    // -- even the terrain shader, which does not sample IBL.
+    // Two of the three spare floats that used to sit here. Every shader that
+    // reads this uniform buffer must declare this struct identically (the
+    // terrain's is this very text, `TERRAIN_WGSL`).
     ibl_enabled: u32,
     ibl_max_mip: f32,
     spot_baked_mask: u32,
@@ -354,19 +354,6 @@ struct LightUniform {
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(1) @binding(0) var<uniform> model_data: ModelUniform;
 @group(2) @binding(0) var<uniform> light: LightUniform;
-@group(3) @binding(0) var t_diffuse: texture_2d<f32>;
-@group(3) @binding(1) var s_diffuse: sampler;
-// The material's tangent-space normal map, linear, with its own sampler
-// (`material_textures`). Read only when `model_data.normal_scale` is not 0.
-@group(3) @binding(2) var t_normal: texture_2d<f32>;
-@group(3) @binding(3) var s_normal: sampler;
-// Occlusion, roughness and metallic in R, G and B -- glTF's packing -- linear;
-// white (no map) leaves the factors as they are.
-@group(3) @binding(4) var t_orm: texture_2d<f32>;
-@group(3) @binding(5) var s_orm: sampler;
-// Emitted colour, sRGB like the albedo; multiplies `model_data.emissive`.
-@group(3) @binding(6) var t_emissive: texture_2d<f32>;
-@group(3) @binding(7) var s_emissive: sampler;
 @group(2) @binding(1) var shadow_sampler: sampler_comparison;
 @group(2) @binding(2) var shadow_map: texture_depth_2d_array;
 @group(2) @binding(4) var point_shadow_map: texture_2d_array<f32>;
@@ -762,34 +749,6 @@ struct Surface {
     emissive: vec3<f32>,
 };
 
-// The vertex normal, or the material's normal map on it. `normal_scale` is per
-// draw, so the branch is uniform.
-fn surface_normal(in: VertOut) -> vec3<f32> {
-    let n = normalize(in.world_normal);
-    if (model_data.normal_scale != 0.0) {
-        return normal_mapped(n, in.world_tangent, in.uv, model_data.normal_scale);
-    }
-    return n;
-}
-
-// The entity's `Material`, as a `Surface`. A lit custom shader starts from
-// this and changes what it means to change, so whatever it leaves alone keeps
-// following the material the entity was given.
-fn material_surface(in: VertOut) -> Surface {
-    var s: Surface;
-    s.albedo = textureSample(t_diffuse, s_diffuse, in.uv).rgb * in.col * model_data.base_color;
-    s.normal = surface_normal(in);
-    // The ORM map scales the factors, as glTF defines it: roughness by G,
-    // metallic by B. Sampled whatever the material names -- the default is
-    // white, which a texel decodes to exactly 1.0, so no map changes nothing.
-    let orm = textureSample(t_orm, s_orm, in.uv).rgb;
-    s.metallic = model_data.metallic * orm.b;
-    s.roughness = model_data.roughness * orm.g;
-    s.occlusion = mix(1.0, orm.r, model_data.occlusion_strength);
-    s.emissive = model_data.emissive * textureSample(t_emissive, s_emissive, in.uv).rgb;
-    return s;
-}
-
 // How far this fragment moved on screen since last frame. Behind last frame's
 // camera there is no previous screen position: the "no velocity" value hands
 // the pixel back to camera reprojection, which gives up on it the same way.
@@ -1123,12 +1082,68 @@ fn shade(in: VertOut, s: Surface) -> SceneOut {
     return out;
 }
 "#,
-            normal_map_wgsl!(),
             crate::area_light::rect_light_wgsl!(),
             crate::cookie::cookie_wgsl!(),
             crate::lightmap::lightmap_wgsl!(),
             crate::spot_shadow::spot_shadow_wgsl!(),
             crate::realtime_gi::probe_grid_wgsl!()
+        )
+    };
+}
+
+/// The standard material's half of [`MESH_WGSL`]: its textures (group 3,
+/// `material_textures`) and `material_surface`, which reads them. Apart
+/// from [`mesh_shading_wgsl`] because the terrain shades through that same
+/// text with a group 3 of its own (its layer arrays and weights,
+/// [`TERRAIN_WGSL`]) -- and two declarations of one binding would not
+/// compile.
+macro_rules! material_surface_wgsl {
+    () => {
+        concat!(
+            r#"
+@group(3) @binding(0) var t_diffuse: texture_2d<f32>;
+@group(3) @binding(1) var s_diffuse: sampler;
+// The material's tangent-space normal map, linear, with its own sampler
+// (`material_textures`). Read only when `model_data.normal_scale` is not 0.
+@group(3) @binding(2) var t_normal: texture_2d<f32>;
+@group(3) @binding(3) var s_normal: sampler;
+// Occlusion, roughness and metallic in R, G and B -- glTF's packing -- linear;
+// white (no map) leaves the factors as they are.
+@group(3) @binding(4) var t_orm: texture_2d<f32>;
+@group(3) @binding(5) var s_orm: sampler;
+// Emitted colour, sRGB like the albedo; multiplies `model_data.emissive`.
+@group(3) @binding(6) var t_emissive: texture_2d<f32>;
+@group(3) @binding(7) var s_emissive: sampler;
+
+// The vertex normal, or the material's normal map on it. `normal_scale` is per
+// draw, so the branch is uniform.
+fn surface_normal(in: VertOut) -> vec3<f32> {
+    let n = normalize(in.world_normal);
+    if (model_data.normal_scale != 0.0) {
+        return normal_mapped(n, in.world_tangent, in.uv, model_data.normal_scale);
+    }
+    return n;
+}
+
+// The entity's `Material`, as a `Surface`. A lit custom shader starts from
+// this and changes what it means to change, so whatever it leaves alone keeps
+// following the material the entity was given.
+fn material_surface(in: VertOut) -> Surface {
+    var s: Surface;
+    s.albedo = textureSample(t_diffuse, s_diffuse, in.uv).rgb * in.col * model_data.base_color;
+    s.normal = surface_normal(in);
+    // The ORM map scales the factors, as glTF defines it: roughness by G,
+    // metallic by B. Sampled whatever the material names -- the default is
+    // white, which a texel decodes to exactly 1.0, so no map changes nothing.
+    let orm = textureSample(t_orm, s_orm, in.uv).rgb;
+    s.metallic = model_data.metallic * orm.b;
+    s.roughness = model_data.roughness * orm.g;
+    s.occlusion = mix(1.0, orm.r, model_data.occlusion_strength);
+    s.emissive = model_data.emissive * textureSample(t_emissive, s_emissive, in.uv).rgb;
+    return s;
+}
+"#,
+            normal_map_wgsl!()
         )
     };
 }
@@ -1139,6 +1154,7 @@ fn shade(in: VertOut, s: Surface) -> SceneOut {
 /// `point_shadow_factor`. Nothing outside a test reads it.
 pub(crate) const MESH_WGSL: &str = concat!(
     mesh_shading_wgsl!(),
+    material_surface_wgsl!(),
     mesh_entry_points_wgsl!(),
     r#"
 // The standard material: what the entity's `Material` says, unchanged.
@@ -1152,115 +1168,19 @@ fn surface(in: VertOut) -> Surface {
 /// has except its `surface`, which is what the author wrote. A lit custom
 /// surface is therefore lit by this very text rather than by a copy of it --
 /// every feature the standard material gains, it gains.
-const MESH_LIT_WGSL: &str = concat!(mesh_shading_wgsl!(), mesh_entry_points_wgsl!());
+const MESH_LIT_WGSL: &str = concat!(
+    mesh_shading_wgsl!(),
+    material_surface_wgsl!(),
+    mesh_entry_points_wgsl!()
+);
 
 const TERRAIN_WGSL: &str = concat!(
+    mesh_shading_wgsl!(),
+    mesh_entry_points_wgsl!(),
     r#"
-const MAX_POINT_LIGHTS: u32 = 8u;
-const MAX_SPOT_LIGHTS: u32 = 8u;
-const PI: f32 = 3.14159265358979323846;
+// World units one layer texture spans: the layers are mapped by world
+// position, not by the chunk's uvs, so neighbouring chunks tile seamlessly.
 const TILE_SIZE: f32 = 2.0;
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
-    cascade_view_proj: array<mat4x4<f32>, 4>,
-    cam_pos: vec3<f32>,
-    time: f32,
-    cam_forward: vec3<f32>,
-    cascade_blend: f32,
-    cascade_splits: vec4<f32>,
-    cascade_count: u32,
-    shadow_filter: u32,
-};
-struct ModelUniform {
-    model: mat4x4<f32>,
-    metallic: f32,
-    roughness: f32,
-    _pad0: f32,
-    _pad1: f32,
-    emissive: vec3<f32>,
-    _pad2: f32,
-    base_color: vec3<f32>,
-    opacity: f32,
-};
-struct PointLightEntry {
-    position: vec3<f32>,
-    // Atlas layer of the light's cookie, or -1.0 for none (`point_cookie`).
-    cookie_layer: f32,
-    color: vec3<f32>,
-    intensity: f32,
-    range: f32,
-    // The light's rotation as a quaternion's x, y, z; w is the positive root.
-    cookie_qx: f32,
-    cookie_qy: f32,
-    cookie_qz: f32,
-};
-struct SpotLightEntry {
-    position: vec3<f32>,
-    // Roll about `direction` from `cookie_basis` (see `cookie.rs`).
-    cookie_roll: f32,
-    direction: vec3<f32>,
-    inner_cos: f32,
-    color: vec3<f32>,
-    outer_cos: f32,
-    intensity: f32,
-    range: f32,
-    // Atlas layer of the light's cookie, or -1.0 for none.
-    cookie_layer: f32,
-    // Layer of the light's shadow map (`spot_shadow`), or -1.0 for none.
-    shadow_layer: f32,
-};
-struct LightUniform {
-    direction: vec3<f32>,
-    _pad0: f32,
-    color: vec3<f32>,
-    _pad1: f32,
-    ambient: vec3<f32>,
-    num_point_lights: u32,
-    point_lights: array<PointLightEntry, 8>,
-    num_spot_lights: u32,
-    // Two of the three spare floats that used to sit here. Both shaders read
-    // the *same* uniform buffer, so both must declare this struct identically
-    // -- even the terrain shader, which does not sample IBL.
-    ibl_enabled: u32,
-    ibl_max_mip: f32,
-    _pad4: f32,
-    spot_lights: array<SpotLightEntry, 8>,
-};
-@group(0) @binding(0) var<uniform> camera: CameraUniform;
-@group(1) @binding(0) var<uniform> model_data: ModelUniform;
-@group(2) @binding(0) var<uniform> light: LightUniform;
-// The decal buffers, read exactly as the mesh shader reads them. Terrain is
-// the ground of most levels, so it is where tyre marks and scorch marks land.
-// The decal buffers, one texture of two layers (one binding of the 16 a stage
-// may sample): 0 is the colour -- premultiplied colour in rgb and "how much
-// of the base albedo survives" in alpha -- and 1 the normal, whose rgb holds
-// `sum(encoded * a)` and alpha `product(1 - a)`, so the decals' contribution
-// decodes as `2 * rgb - (1 - a)`, which is `a * n` -- making the blend a plain
-// weighted sum of "what the surface had" and "what the decals put there".
-// Read with textureLoad at the fragment's own pixel -- screen-space buffers,
-// no uv to sample and no filtering to want. The colour layer was written
-// through an sRGB view and reads back encoded here (the array is the linear
-// format the normal needs), so `decal_colour` decodes it, as the sRGB view's
-// own read would have.
-@group(2) @binding(10) var decal_buffers: texture_2d_array<f32>;
-fn decal_srgb_to_linear(c: f32) -> f32 {
-    if (c <= 0.04045) {
-        return c / 12.92;
-    }
-    return pow((c + 0.055) / 1.055, 2.4);
-}
-fn decal_colour(p: vec2<i32>) -> vec4<f32> {
-    let e = textureLoad(decal_buffers, p, 0, 0);
-    return vec4<f32>(
-        decal_srgb_to_linear(e.r),
-        decal_srgb_to_linear(e.g),
-        decal_srgb_to_linear(e.b),
-        e.a
-    );
-}
-fn decal_normal(p: vec2<i32>) -> vec4<f32> {
-    return textureLoad(decal_buffers, p, 1, 0);
-}
 // The four layers' colours, one array layer each (`terrain_layers`).
 @group(3) @binding(0) var t_layers: texture_2d_array<f32>;
 @group(3) @binding(1) var t_weight: texture_2d<f32>;
@@ -1280,168 +1200,6 @@ struct TerrainLayers {
 // Each layer's ORM map -- occlusion, roughness, metallic in R, G, B, as glTF
 // and the mesh shader's `t_orm` pack them -- the same way.
 @group(3) @binding(5) var t_layer_orms: texture_2d_array<f32>;
-@group(2) @binding(1) var shadow_sampler: sampler_comparison;
-@group(2) @binding(2) var shadow_map: texture_depth_2d_array;
-@group(2) @binding(4) var point_shadow_map: texture_2d_array<f32>;
-
-struct VertIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) col: vec3<f32>,
-    @location(2) normal: vec3<f32>,
-    @location(3) uv: vec2<f32>,
-}
-struct VertOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) col: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) world_pos: vec3<f32>,
-}
-@vertex
-fn vs_main(in: VertIn) -> VertOut {
-    var out: VertOut;
-    let world_pos4 = model_data.model * vec4<f32>(in.pos, 1.0);
-    out.clip_pos = camera.view_proj * world_pos4;
-    out.world_pos = world_pos4.xyz;
-    out.col = in.col;
-    let normal_matrix = mat3x3<f32>(
-        model_data.model[0].xyz,
-        model_data.model[1].xyz,
-        model_data.model[2].xyz,
-    );
-    out.world_normal = normalize(normal_matrix * in.normal);
-    out.uv = in.uv;
-    return out;
-}
-// The directional shadow lookup, filtered. `soft` is `camera.shadow_filter`
-// (`ShadowSettings::soft`): hard reads the one texel the point falls in;
-// soft averages a 3x3 grid of the comparison sampler's own bilinear
-// lookups, one texel apart -- a ~4-texel tent around the point, which is
-// what Unity URP's medium soft shadows and Godot's default PCF filter do.
-// Without it a shadow's edge is the shadow map's texel grid, stepped and
-// crawling as the camera moves. The comparison sampler is linear for both:
-// sampled at a texel's exact centre, its bilinear weights put everything on
-// that texel, which is what keeps hard exactly what it was.
-fn shadow_filtered(uv: vec2<f32>, layer: i32, depth: f32, soft: u32) -> f32 {
-    let size = vec2<f32>(textureDimensions(shadow_map));
-    if (soft == 0u) {
-        let centre = (floor(uv * size) + vec2<f32>(0.5, 0.5)) / size;
-        return textureSampleCompareLevel(shadow_map, shadow_sampler, centre, layer, depth);
-    }
-    let texel = vec2<f32>(1.0, 1.0) / size;
-    var sum = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, layer, depth);
-        }
-    }
-    return sum / 9.0;
-}
-// One cascade's lookup. Returns 1.0 (fully lit) outside the cascade, which is
-// what lets the caller fall through to a wider one.
-fn shadow_sample(world_pos: vec3<f32>, vp: mat4x4<f32>, layer: i32) -> f32 {
-    let lsp = vp * vec4<f32>(world_pos, 1.0);
-    let proj = lsp.xyz / lsp.w;
-    let uv = proj.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    let depth = proj.z;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth < 0.0 || depth > 1.0) {
-        return 1.0;
-    }
-    return shadow_filtered(uv, layer, depth - 0.003, camera.shadow_filter);
-}
-// Which cascade covers this fragment, chosen by distance along the view axis --
-// the same axis the cascades were sliced along. Radial distance would disagree
-// at the screen edges and could name a cascade whose slice does not contain
-// the point.
-fn cascade_for(view_depth: f32) -> i32 {
-    var layer = 0;
-    if (view_depth >= camera.cascade_splits.x) { layer = 1; }
-    if (view_depth >= camera.cascade_splits.y) { layer = 2; }
-    if (view_depth >= camera.cascade_splits.z) { layer = 3; }
-    return min(layer, i32(camera.cascade_count) - 1);
-}
-fn cascade_far(layer: i32) -> f32 {
-    if (layer == 0) { return camera.cascade_splits.x; }
-    if (layer == 1) { return camera.cascade_splits.y; }
-    if (layer == 2) { return camera.cascade_splits.z; }
-    return camera.cascade_splits.w;
-}
-fn shadow_factor(world_pos: vec3<f32>) -> f32 {
-    let view_depth = dot(world_pos - camera.cam_pos, camera.cam_forward);
-    let layer = cascade_for(view_depth);
-    var lit = shadow_sample(world_pos, camera.cascade_view_proj[layer], layer);
-    // Fade across the boundary rather than switching hard. Neighbouring
-    // cascades have different texel densities, so the seam is visible as a
-    // step in shadow sharpness without this. Unreal fades by default; Unity
-    // and Godot default it off, and `cascade_blend = 0` reproduces their hard
-    // edge exactly.
-    let last = i32(camera.cascade_count) - 1;
-    if (camera.cascade_blend > 0.0 && layer < last) {
-        let far = cascade_far(layer);
-        let band = far * camera.cascade_blend;
-        if (band > 0.0 && view_depth > far - band) {
-            let t = clamp((view_depth - (far - band)) / band, 0.0, 1.0);
-            let next = shadow_sample(world_pos, camera.cascade_view_proj[layer + 1], layer + 1);
-            lit = mix(lit, next, t);
-        }
-    }
-    return lit;
-}
-fn point_shadow_factor(light_index: u32, to_frag: vec3<f32>) -> f32 {
-    let ax = abs(to_frag.x);
-    let ay = abs(to_frag.y);
-    let az = abs(to_frag.z);
-    var face: u32;
-    var u: f32;
-    var v: f32;
-    var ma: f32;
-    if (ax >= ay && ax >= az) {
-        ma = ax;
-        if (to_frag.x > 0.0) {
-            face = 0u;
-            u = -to_frag.z;
-            v = -to_frag.y;
-        } else {
-            face = 1u;
-            u = to_frag.z;
-            v = -to_frag.y;
-        }
-    } else if (ay >= ax && ay >= az) {
-        ma = ay;
-        if (to_frag.y > 0.0) {
-            face = 2u;
-            u = to_frag.x;
-            v = to_frag.z;
-        } else {
-            face = 3u;
-            u = to_frag.x;
-            v = -to_frag.z;
-        }
-    } else {
-        ma = az;
-        if (to_frag.z > 0.0) {
-            face = 4u;
-            u = to_frag.x;
-            v = -to_frag.y;
-        } else {
-            face = 5u;
-            u = -to_frag.x;
-            v = -to_frag.y;
-        }
-    }
-    let ndc = vec2<f32>(u, v) / max(ma, 0.0001);
-    let uv = ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    let size = 512.0;
-    let px = vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * size);
-    let layer = i32(light_index * 6u + face);
-    let stored = textureLoad(point_shadow_map, px, layer, 0).r;
-    let dist = length(to_frag);
-    if (dist - 0.1 > stored) {
-        return 0.0;
-    }
-    return 1.0;
-}
 // The shading normal the blended layer normal maps give. Terrain has no
 // vertex tangents and needs none: its layers are mapped by world position
 // (`tiled_uv` is world xz), so u runs along world +x and v along world +z
@@ -1483,167 +1241,43 @@ fn terrain_normal_mapped(n: vec3<f32>, m: vec3<f32>) -> vec3<f32> {
     let b = cross(tt, n);
     return normalize(tt * m.x + b * m.y + n * m.z);
 }
-fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / (PI * denom * denom);
-}
-fn geometry_schlick_ggx(ndotx: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = r * r / 8.0;
-    return ndotx / (ndotx * (1.0 - k) + k);
-}
-fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
-    return geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness);
-}
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0, 1.0, 1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
-}
-struct SceneOut {
-    @location(0) colour: vec4<f32>,
-    // World normal in rgb, roughness in alpha -- what a reflection ray needs to
-    // know about the surface it starts from. Written here rather than
-    // reconstructed from depth later, because this is where the normal the
-    // surface was actually shaded with exists, decals included.
-    @location(1) normal_roughness: vec4<f32>,
-    // The rest are written with what the main pass clears them to -- "no
-    // velocity" (`post_process::VELOCITY_NONE`; terrain does not move, and
-    // camera reprojection is exact for it) and no GI albedo or indirect
-    // light (the opaque meshes' are what screen-space GI works from) --
-    // rather than masked off. A pipeline whose targets differ in write mask
-    // needs independent blending, which OpenGL ES 3.1 does not have, and
-    // WebGPU allows a write only where the shader has an output. Terrain is
-    // drawn first in its pass, so a mesh behind it fails the depth test and
-    // these are exactly what masking left.
-    @location(2) velocity: vec2<f32>,
-    @location(3) gi_indirect: vec4<f32>,
-    @location(4) gi_albedo: vec2<f32>,
-};
-
-@fragment
-fn fs_main(in: VertOut) -> SceneOut {
+// The terrain as a `Surface`: its layers blended by the splat weights --
+// colour, normal map and ORM alike, so a layer boundary is halfway between
+// the two layers' surfaces -- and then lit by `shade`, the very text that
+// lights a mesh. Unity's terrain is a surface on its standard lighting in
+// the same way, Unreal's landscape a material on its, and so the terrain
+// gets the sky, the light probes, the reflection probes and the
+// screen-space reflections a mesh gets, and whatever is added to them.
+// Before this it was lit by a copy of the direct lighting with a flat
+// ambient term, and nothing reflected off it.
+fn surface(in: VertOut) -> Surface {
     var w = textureSample(t_weight, s_terrain, in.uv);
     let w_sum = max(w.r + w.g + w.b + w.a, 0.0001);
     w = w / w_sum;
     let tiled_uv = in.world_pos.xz / TILE_SIZE;
-
+    var s: Surface;
     // The layers' normal maps, blended in tangent space by the same weights
     // as their colours and then laid onto the surface once -- what Unity's
-    // terrain shader does. Before the decals, as in the mesh shader: a decal
-    // replaces what the surface had, its normal map included.
-    let geom_n = terrain_normal_mapped(
+    // terrain shader does. `shade` puts the decals on top, as on a mesh.
+    s.normal = terrain_normal_mapped(
         normalize(in.world_normal),
         layer_normal(0, tiled_uv) * w.r + layer_normal(1, tiled_uv) * w.g
             + layer_normal(2, tiled_uv) * w.b + layer_normal(3, tiled_uv) * w.a
     );
-    // A surface with no decal reads (0, 0, 0, 1) here and keeps its own normal
-    // exactly.
-    let dnorm = decal_normal(vec2<i32>(in.clip_pos.xy));
-    let n = normalize(
-        geom_n * dnorm.a + (2.0 * dnorm.rgb - vec3<f32>(1.0 - dnorm.a))
-    );
-    let v = normalize(camera.cam_pos - in.world_pos);
-
     let c0 = textureSample(t_layers, s_terrain, tiled_uv, 0).rgb;
     let c1 = textureSample(t_layers, s_terrain, tiled_uv, 1).rgb;
     let c2 = textureSample(t_layers, s_terrain, tiled_uv, 2).rgb;
     let c3 = textureSample(t_layers, s_terrain, tiled_uv, 3).rgb;
-    var albedo = (c0 * w.r + c1 * w.g + c2 * w.b + c3 * w.a) * in.col * model_data.base_color;
-    // Before lighting, for the same reason the mesh shader folds it there: a
-    // decal in albedo darkens in shadow because the surface itself changed.
-    let dbuf = decal_colour(vec2<i32>(in.clip_pos.xy));
-    albedo = albedo * dbuf.a + dbuf.rgb;
-
-    // Blended by the splat weights like the colours, so a layer boundary
-    // shades halfway between the two layers' surfaces.
+    s.albedo = (c0 * w.r + c1 * w.g + c2 * w.b + c3 * w.a) * in.col * model_data.base_color;
     let orm = layer_orm(0, tiled_uv) * w.r + layer_orm(1, tiled_uv) * w.g
         + layer_orm(2, tiled_uv) * w.b + layer_orm(3, tiled_uv) * w.a;
-    let occlusion = orm.r;
-    let metallic = orm.b;
-    let roughness = max(orm.g, 0.04);
-    let f0 = mix(vec3<f32>(0.04, 0.04, 0.04), albedo, metallic);
-    let n_dot_v = max(dot(n, v), 0.0001);
-    let lit = shadow_factor(in.world_pos);
-
-    var lo = vec3<f32>(0.0, 0.0, 0.0);
-    {
-        let l = normalize(-light.direction);
-        let h = normalize(v + l);
-        let n_dot_l = max(dot(n, l), 0.0);
-        let n_dot_h = max(dot(n, h), 0.0);
-        let h_dot_v = max(dot(h, v), 0.0);
-        let ndf = distribution_ggx(n_dot_h, roughness);
-        let g = geometry_smith(n_dot_v, n_dot_l, roughness);
-        let f = fresnel_schlick(h_dot_v, f0);
-        let kd = (vec3<f32>(1.0, 1.0, 1.0) - f) * (1.0 - metallic);
-        let specular = (ndf * g * f) / (4.0 * n_dot_v * n_dot_l + 0.0001);
-        lo += (kd * albedo / PI + specular) * light.color * n_dot_l * lit;
-    }
-    for (var i: u32 = 0u; i < light.num_point_lights; i++) {
-        let pl = light.point_lights[i];
-        let to_light = pl.position - in.world_pos;
-        let dist = length(to_light);
-        if dist < pl.range {
-            let l = normalize(to_light);
-            let h = normalize(v + l);
-            let n_dot_l = max(dot(n, l), 0.0);
-            let n_dot_h = max(dot(n, h), 0.0);
-            let h_dot_v = max(dot(h, v), 0.0);
-            let t = 1.0 - dist / pl.range;
-            let ndf = distribution_ggx(n_dot_h, roughness);
-            let g = geometry_smith(n_dot_v, n_dot_l, roughness);
-            let f = fresnel_schlick(h_dot_v, f0);
-            let kd = (vec3<f32>(1.0, 1.0, 1.0) - f) * (1.0 - metallic);
-            let specular = (ndf * g * f) / (4.0 * n_dot_v * n_dot_l + 0.0001);
-            let pt_lit = point_shadow_factor(i, -to_light);
-            lo += (kd * albedo / PI + specular) * pl.color * point_cookie(pl, in.world_pos) * (pl.intensity * t * t) * n_dot_l * pt_lit;
-        }
-    }
-    for (var j: u32 = 0u; j < light.num_spot_lights; j++) {
-        let sl = light.spot_lights[j];
-        let to_light = sl.position - in.world_pos;
-        let dist = length(to_light);
-        if dist < sl.range {
-            let light_dir = normalize(to_light);
-            let cos_angle = dot(-light_dir, sl.direction);
-            let spot_factor = smoothstep(sl.outer_cos, sl.inner_cos, cos_angle);
-            if spot_factor > 0.0 {
-                let l = light_dir;
-                let h = normalize(v + l);
-                let n_dot_l = max(dot(n, l), 0.0);
-                let n_dot_h = max(dot(n, h), 0.0);
-                let h_dot_v = max(dot(h, v), 0.0);
-                let t = 1.0 - dist / sl.range;
-                let ndf = distribution_ggx(n_dot_h, roughness);
-                let g = geometry_smith(n_dot_v, n_dot_l, roughness);
-                let f = fresnel_schlick(h_dot_v, f0);
-                let kd = (vec3<f32>(1.0, 1.0, 1.0) - f) * (1.0 - metallic);
-                let specular = (ndf * g * f) / (4.0 * n_dot_v * n_dot_l + 0.0001);
-                lo += (kd * albedo / PI + specular) * sl.color * spot_cookie(sl, in.world_pos) * spot_shadow(sl, in.world_pos, camera.shadow_filter) * (sl.intensity * t * t * spot_factor) * n_dot_l;
-            }
-        }
-    }
-    // Rect lights (see `crate::area_light`): their whole contribution,
-    // diffuse and specular, already integrated over each rectangle.
-    lo += rect_light_radiance(n, v, in.world_pos, albedo, f0, metallic, roughness, camera.shadow_filter, 0u);
-    // Occlusion darkens the indirect light only -- here the ambient term --
-    // as the mesh shader's does: the direct lights' shadows already say what
-    // blocks them (glTF's occlusion texture is defined that way).
-    let color = light.ambient * albedo * occlusion + lo + model_data.emissive;
-    var out: SceneOut;
-    out.colour = vec4<f32>(color, model_data.opacity);
-    out.normal_roughness = vec4<f32>(n, roughness);
-    // `VELOCITY_NONE`'s red and green, the largest half float.
-    out.velocity = vec2<f32>(65504.0);
-    out.gi_indirect = vec4<f32>(0.0);
-    out.gi_albedo = vec2<f32>(0.0);
-    return out;
+    s.occlusion = orm.r;
+    s.metallic = orm.b;
+    s.roughness = orm.g;
+    s.emissive = model_data.emissive;
+    return s;
 }
-"#,
-    crate::area_light::rect_light_wgsl!(),
-    crate::cookie::cookie_wgsl!(),
-    crate::spot_shadow::spot_shadow_wgsl!()
+"#
 );
 
 /// The instanced shadow shaders' view of the model buffer.
@@ -3385,7 +3019,6 @@ fn create_light_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     bindings: &LightBindings,
-    for_terrain: bool,
 ) -> wgpu::BindGroup {
     let mut entries = vec![
         wgpu::BindGroupEntry {
@@ -3477,12 +3110,6 @@ fn create_light_bind_group(
         binding: LIGHTMAP_BINDING,
         resource: wgpu::BindingResource::TextureView(&bindings.lightmaps.array_view),
     });
-    // The terrain's variant of the group holds only what its shader reads
-    // (`terrain_light_bgl_entries`), and a bind group must name exactly its
-    // layout's bindings -- an extra entry is a validation error.
-    if for_terrain {
-        entries.retain(|e| TERRAIN_LIGHT_BINDINGS.contains(&e.binding));
-    }
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("light bg"),
         layout,
@@ -3749,35 +3376,6 @@ fn light_bgl_entries(cube_arrays: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
 
 /// The binding of the lightmap array in group 2.
 const LIGHTMAP_BINDING: u32 = 22;
-
-/// The group-2 bindings [`TERRAIN_WGSL`] declares, and so the only ones its
-/// variant of the group carries (`terrain_light_bgl_entries`): the light
-/// uniform, the directional and point shadows, the decal buffers, the rect
-/// lights' uniform and LTC tables, the spot cookies and the spot shadows.
-/// `the_terrain_lighting_group_is_exactly_what_its_shader_declares` holds
-/// this list to the shader text, both ways.
-const TERRAIN_LIGHT_BINDINGS: [u32; 12] = [0, 1, 2, 4, 10, 14, 15, 17, 18, 19, 20, 21];
-
-/// Group 2 as the terrain pipeline sees it: [`light_bgl_entries`] cut down to
-/// [`TERRAIN_LIGHT_BINDINGS`]. WebGPU counts sampled textures across a whole
-/// pipeline, sixteen at most. The terrain's own group 3 bound nine (four
-/// layers, their four normal maps and the weights) until the layers became
-/// arrays (`terrain_layers`) and it bound three. It used to keep every
-/// binding but the lightmap array -- eleven textures, five of them (the
-/// three IBL maps, the SSR result, the reflection probes' cubes) never read
-/// by a shader that does not sample IBL or reflections -- and was at the
-/// limit with only the five layer and weight textures, which left the layer
-/// normal maps nowhere to go. A layout may leave out what its shader does
-/// not use; the bind group built against it takes the same buffers and views
-/// as the full one, filtered the same way (`create_light_bind_group`).
-fn terrain_light_bgl_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
-    // Either `cube_arrays`: the only binding it decides, 13, is cut.
-    light_bgl_entries(true)
-        .into_iter()
-        .filter(|e| TERRAIN_LIGHT_BINDINGS.contains(&e.binding))
-        .collect()
-}
-
 /// The terrain's group 3: the layers' colours as one array (0), the weight
 /// texture (1), the sampler both are read through (2), the layers' normal
 /// maps as one array (3), which layers have a normal map and which an ORM
@@ -4330,14 +3928,10 @@ pub struct WgpuSurface {
     model_bind_group: wgpu::BindGroup,
     light_buffer: wgpu::Buffer,
     light_bind_group: wgpu::BindGroup,
-    /// [`Self::light_bind_group`] without the lightmap array, for the terrain
-    /// pipeline (see `terrain_light_bgl_entries`). Rebuilt with it.
-    light_bind_group_terrain: wgpu::BindGroup,
     /// Kept because `light_bind_group` is rebuilt whenever the skybox changes:
     /// a bind group is immutable, so swapping the dummy IBL maps for real ones
     /// (or back) means building a new one against this same layout.
     light_bgl: std::sync::Arc<wgpu::BindGroupLayout>,
-    light_bgl_terrain: std::sync::Arc<wgpu::BindGroupLayout>,
     _white_texture: crate::profiler::TrackedTexture,
     _sampler: wgpu::Sampler,
     default_texture_bind_group: wgpu::BindGroup,
@@ -6082,11 +5676,6 @@ impl WgpuSurface {
             label: Some("light bgl"),
             entries: &light_bgl_entries(caps.cube_arrays),
         });
-        // The terrain's own variant: the same group minus the lightmap array.
-        let light_bgl_terrain = device.cached_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("light bgl (terrain)"),
-            entries: &terrain_light_bgl_entries(),
-        });
 
         // Bound at 5 and 6 whenever no skybox is loaded. 1x1x6 and cleared to
         // black: the shader never samples it (`ibl_enabled` is 0 in that case),
@@ -6588,9 +6177,7 @@ impl WgpuSurface {
             spot_shadow_view: &spot_shadow_view,
             spot_shadow_buffer: &spot_shadow_buffer,
         };
-        let light_bind_group = create_light_bind_group(&device, &light_bgl, &light_bindings, false);
-        let light_bind_group_terrain =
-            create_light_bind_group(&device, &light_bgl_terrain, &light_bindings, true);
+        let light_bind_group = create_light_bind_group(&device, &light_bgl, &light_bindings);
 
         let vertex_buffer_layout = wgpu::VertexBufferLayout {
             array_stride: VERTEX_STRIDE,
@@ -7089,9 +6676,18 @@ impl WgpuSurface {
         });
         let terrain_layers = crate::terrain_layers::TerrainLayerArrays::new(&device);
 
+        // Built as the mesh shader is, reflection layout included: the
+        // terrain is shaded by the mesh shader's own lighting (`TERRAIN_WGSL`),
+        // so it binds the whole lighting group and draws through the opaque
+        // mesh pipeline's description -- the same targets, culling and depth
+        // test the terrain's own copy of it had.
         let terrain_shader = device.cached_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain shader"),
-            source: wgpu::ShaderSource::Wgsl(TERRAIN_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                with_reflection_layout(TERRAIN_WGSL, caps.cube_arrays)
+                    .into_owned()
+                    .into(),
+            ),
         });
         let terrain_pipeline_layout =
             device.cached_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -7099,77 +6695,16 @@ impl WgpuSurface {
                 bind_group_layouts: &[
                     Some(&camera_bgl),
                     Some(&model_bgl),
-                    Some(&light_bgl_terrain),
+                    Some(&light_bgl),
                     Some(&terrain_bgl),
                 ],
                 immediate_size: 0,
             });
-        let terrain_desc = wgpu::RenderPipelineDescriptor {
-            label: Some("terrain pipeline"),
-            layout: Some(&terrain_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &terrain_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(vertex_buffer_layout.clone())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &terrain_shader,
-                entry_point: Some("fs_main"),
-                targets: &[
-                    // `None`, not `REPLACE`, which writes the same pixels:
-                    // wgpu compares the `Option` itself, and one target's
-                    // `REPLACE` beside the others' `None` would need
-                    // independent blending (as the mesh pipeline's did).
-                    Some(wgpu::ColorTargetState {
-                        format: crate::post_process::HDR_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    // Terrain writes its normal too: it is a reflector like any other.
-                    Some(wgpu::ColorTargetState {
-                        format: crate::post_process::NORMAL_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    // The velocity and the GI albedo and indirect light are
-                    // written as their clear values, not masked: see the
-                    // terrain shader's `SceneOut`.
-                    Some(wgpu::ColorTargetState {
-                        format: crate::post_process::VELOCITY_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState {
-                        format: crate::post_process::GI_INDIRECT_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState {
-                        format: crate::post_process::GI_ALBEDO_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                ],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        };
+        let terrain_desc = opaque_mesh_desc(
+            "terrain pipeline",
+            &terrain_shader,
+            &terrain_pipeline_layout,
+        );
         let terrain_pipeline = device.cached_render_pipeline(&terrain_desc);
         let terrain_pipeline_msaa = crate::msaa::variant(&device, &terrain_desc, msaa_supported);
 
@@ -7236,9 +6771,7 @@ impl WgpuSurface {
             model_bind_group,
             light_buffer,
             light_bind_group,
-            light_bind_group_terrain,
             light_bgl,
-            light_bgl_terrain,
             _white_texture: white_texture,
             _sampler: sampler,
             default_texture_bind_group,
@@ -7775,11 +7308,7 @@ impl WgpuSurface {
             spot_shadow_view: &self.spot_shadow_view,
             spot_shadow_buffer: &self.spot_shadow_buffer,
         };
-        let bind_group = create_light_bind_group(&self.device, &self.light_bgl, &bindings, false);
-        let terrain_bind_group =
-            create_light_bind_group(&self.device, &self.light_bgl_terrain, &bindings, true);
-        self.light_bind_group = bind_group;
-        self.light_bind_group_terrain = terrain_bind_group;
+        self.light_bind_group = create_light_bind_group(&self.device, &self.light_bgl, &bindings);
     }
 
     /// Whether a skybox is currently loaded and will be rendered.
@@ -10355,8 +9884,8 @@ impl WgpuSurface {
         for &(i, slot) in &terrain_plan {
             let model_data = ModelUniformData {
                 model: terrain_draw_calls[i].model.to_cols_array_2d(),
-                // Terrain writes no velocity (its pipeline masks it off);
-                // the camera reprojection covers what does not move.
+                // Terrain does not move: last frame's matrix is this one, so
+                // its velocity (`fragment_velocity`) is the camera's alone.
                 prev_model: terrain_draw_calls[i].model.to_cols_array_2d(),
                 metallic: 0.0,
                 roughness: 0.9,
@@ -10366,10 +9895,12 @@ impl WgpuSurface {
                 _pad2: 0.0,
                 base_color: [1.0, 1.0, 1.0],
                 opacity: 1.0,
-                // Terrain has no lightmap UVs; its pipeline does not read these.
+                // Terrain has no lightmap: `shade` reads a negative layer as
+                // none, so it lights the terrain by every light, baked or not.
                 lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
                 lightmap_layer: -1.0,
-                // Nor a normal map: its shader has no tangents to read one by.
+                // Nor a material normal map: its layers' maps are laid on by
+                // world axes in its own `surface`, which reads none of these.
                 normal_scale: 0.0,
                 occlusion_strength: 0.0,
                 lightmap_directional: 0.0,
@@ -10880,15 +10411,11 @@ impl WgpuSurface {
             pass.set_bind_group(2, &self.light_bind_group, &[]);
 
             // Terrain first, then the rest (unlit custom shaders were drawn
-            // before this pass, for the same reason). Terrain has no velocity
-            // of its own: it writes the clear value -- "no velocity", camera
-            // reprojection -- and so does every pixel it covers have to keep.
-            // Drawn after a mesh behind it, that mesh's velocity would be
-            // there already and terrain's write would replace it correctly;
-            // drawn first, the mesh behind fails the depth test and writes
-            // nothing, so the order costs nothing either way and was what
-            // kept the old masked-off velocity right. Nothing else changes:
-            // the depth test, not the order, decides what is seen.
+            // before this pass). The order decides nothing any more: the
+            // terrain writes every target a mesh writes, by the mesh shader's
+            // own `shade` (`TERRAIN_WGSL`), so the depth test alone decides
+            // what is seen. It was what kept the terrain's old "no velocity"
+            // and "no GI" writes from landing on a mesh behind it.
             // Terrain chunks get their own model-buffer slots, starting right
             // after the ones `draw_calls` used above (`opaque`/`transparent`
             // only ever index `0..draw_calls.len().min(MAX_OBJECTS)`), so a
@@ -10896,11 +10423,6 @@ impl WgpuSurface {
             // is capped the same way `draw_calls` is: once it reaches
             // `MAX_OBJECTS` further terrain chunks are skipped rather than
             // overrunning `model_buffer`.
-            // The terrain's pipeline was built against its own cut of the
-            // lighting group (`terrain_light_bgl_entries`), so it draws with
-            // the matching bind group; the full one goes back for everything
-            // after it.
-            pass.set_bind_group(2, &self.light_bind_group_terrain, &[]);
             for (&(i, terrain_slot), terrain_bg) in terrain_plan.iter().zip(&terrain_bind_groups) {
                 // Looked up again only to get the borrow, never to decide
                 // whether this chunk draws -- that decision is the slot
@@ -10916,13 +10438,15 @@ impl WgpuSurface {
                 );
                 pass.set_bind_group(3, terrain_bg, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                // `vs_main`'s last-frame positions, as every pipeline on it
+                // takes them (`MESH_VERTEX_BUFFERS`).
+                pass.set_vertex_buffer(1, mesh.previous_vertex_buffer().slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 frame_draw_calls += 1;
                 frame_objects_drawn += 1;
                 frame_triangles += (mesh.index_count / 3) as u64;
             }
-            pass.set_bind_group(2, &self.light_bind_group, &[]);
 
             for &i in opaque.iter().filter(|&&i| !in_unlit_pass[i]) {
                 let (mesh_id, _, tex_id, mat, custom_path) = &draw_calls[i];
@@ -13344,39 +12868,6 @@ mod tests {
         );
     }
 
-    /// The terrain's cut of the lighting group is a list kept by hand, and
-    /// each way it can drift fails differently: a binding the shader declares
-    /// but the list lacks fails pipeline creation (loudly, but only in a run
-    /// that builds the pipeline), while a binding the list keeps but the
-    /// shader no longer reads fails nothing at all -- it just spends a slot of
-    /// the sixteen the layer normal maps needed. Both directions, from the
-    /// shader's own text.
-    #[test]
-    fn the_terrain_lighting_group_is_exactly_what_its_shader_declares() {
-        let mut declared: Vec<u32> = TERRAIN_WGSL
-            .match_indices("@group(2) @binding(")
-            .map(|(at, prefix)| {
-                let rest = &TERRAIN_WGSL[at + prefix.len()..];
-                rest[..rest.find(')').unwrap()].parse().unwrap()
-            })
-            .collect();
-        declared.sort_unstable();
-        declared.dedup();
-        assert!(
-            declared.len() > 5,
-            "premise: the scan found the shader's group-2 declarations: {declared:?}"
-        );
-        assert_eq!(declared, TERRAIN_LIGHT_BINDINGS.to_vec());
-        let layout: Vec<u32> = terrain_light_bgl_entries()
-            .iter()
-            .map(|e| e.binding)
-            .collect();
-        assert_eq!(
-            layout, declared,
-            "the layout carries every binding the list names, and only those"
-        );
-    }
-
     // The message has to be good enough to fix the shader from, not just
     // "error": this fires while someone is mid-edit, and the log line is all
     // they get. Asserts on the concrete line:column and the offending token so
@@ -13515,11 +13006,13 @@ mod tests {
         };
         let limit = wgpu::Limits::default().max_sampled_textures_per_shader_stage as usize;
         let lighting = textures(&light_bgl_entries(true));
-        // The terrain's group 2 keeps only what its shader reads
-        // (`terrain_light_bgl_entries`): with all of it the terrain would bind
-        // more than the limit allows.
-        let terrain =
-            textures(&terrain_light_bgl_entries()) + textures(&terrain_texture_bgl_entries());
+        // The terrain binds the whole lighting group, as a mesh does: it is
+        // shaded by the mesh shader's `shade` (`TERRAIN_WGSL`), which samples
+        // all of it. It used to bind a cut of it -- six of these textures,
+        // none of the sky's, the probes' or the reflections' -- because its
+        // shader read none of those; the cut is what kept the room its own
+        // group 3 now spends.
+        let terrain = lighting + textures(&terrain_texture_bgl_entries());
         assert!(
             terrain <= limit,
             "the terrain pipeline binds {terrain} sampled textures; WebGPU allows {limit}"
@@ -13527,22 +13020,19 @@ mod tests {
         // The terrain's own group: one array each of the layers' colours,
         // normal maps and ORM maps, and the weights -- one more per kind of
         // layer map, not four (`terrain_layers`). With a texture per layer
-        // per kind the first two kinds took nine, and the terrain sat at
-        // fifteen of sixteen with no room for the third. Asserted exactly, so
-        // a layout that quietly dropped one could not pass for one under the
-        // limit.
+        // per kind the first two kinds took nine, and twelve lighting
+        // textures beside them would be 21. Asserted exactly, so a layout
+        // that quietly dropped one could not pass for one under the limit.
         assert_eq!(
             textures(&terrain_texture_bgl_entries()),
             4,
             "the layers' colours, normal maps and ORM maps as one array each, and the weights"
         );
-        // The trimmed group 2 is no longer what keeps the terrain under the
-        // limit -- the whole lighting group with these three would fit -- but
-        // it is what leaves the room: kept for the next layer map, not the
-        // limit.
+        // At the limit, as the mesh pipeline is: a new layer map has to come
+        // out of an array that is there already, not a binding of its own.
         assert_eq!(
-            terrain, 10,
-            "six lighting textures (`TERRAIN_LIGHT_BINDINGS`) and four of the terrain's own"
+            terrain, limit,
+            "twelve lighting textures and four of the terrain's own"
         );
         // Mesh, transparent and custom-shader pipelines: group 3 is the
         // material's textures (`material_textures`), every one of which a

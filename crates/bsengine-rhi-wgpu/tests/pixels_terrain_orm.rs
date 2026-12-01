@@ -106,7 +106,7 @@ fn side_sun() -> Light {
     }
 }
 
-/// Only ambient light, which is all the indirect light a terrain gets.
+/// Only ambient light: the indirect light, with no sky or probes to replace it.
 fn ambient_only() -> Light {
     Light {
         color: Vec3::ZERO,

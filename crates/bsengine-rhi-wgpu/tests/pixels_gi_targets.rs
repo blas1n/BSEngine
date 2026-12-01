@@ -290,14 +290,15 @@ fn probes_and_lightmaps_record_the_diffuse_share() {
     );
 }
 
-/// Terrain writes no GI inputs: in front of the square it leaves both
-/// targets at zero, their clear value, where the square had written its
-/// own. Terrain writes every target, the GI ones as zero rather than
-/// masked off -- OpenGL ES 3.1 has no independent blending -- and is drawn
-/// first, so what is behind it fails the depth test either way; this is
-/// what holds the zero to being zero, and not the hidden square's.
+/// Terrain records its GI inputs as a mesh does -- it is shaded by the mesh
+/// shader's `shade` -- so in front of the square both targets hold the
+/// terrain's own: its reflectance (its grey layer under the harness cube's
+/// face tint) and the flat ambient times it. It used to write zeros there, which left
+/// screen-space GI nothing to work from on the ground of every terrain
+/// level; zeros fail the first assertion and the hidden square's values the
+/// second.
 #[test]
-fn terrain_in_front_leaves_the_gi_targets_empty() {
+fn terrain_in_front_records_its_own_gi_inputs() {
     let mut h = Harness::new();
     let cube = white_square(&mut h);
     let block = h.cube();
@@ -336,9 +337,19 @@ fn terrain_in_front_leaves_the_gi_targets_empty() {
         "premise: the wall hides the square -- the centre is as with the wall alone"
     );
     let (albedo, indirect) = h.gi();
-    assert_eq!(
-        (centre(&albedo), centre(&indirect)),
-        (Vec3::ZERO, Vec3::ZERO),
-        "terrain gives screen-space GI nothing to work from"
+    let a = centre(&albedo);
+    assert!(
+        a.min_element() > 0.02,
+        "the terrain writes a reflectance: {a}"
+    );
+    assert!(
+        (a - ALBEDO).abs().max_element() > 0.1,
+        "the terrain's own, not the hidden square's {ALBEDO}: {a}"
+    );
+    let i = centre(&indirect);
+    assert!(
+        (i - AMBIENT * a).abs().max_element() < 2e-3,
+        "the indirect light is the ambient times that reflectance: {i} vs {}",
+        AMBIENT * a
     );
 }

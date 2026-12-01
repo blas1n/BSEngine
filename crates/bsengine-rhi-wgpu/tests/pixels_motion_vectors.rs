@@ -262,26 +262,17 @@ fn a_custom_shader_writes_no_velocity() {
     assert!(bx.abs() < 1e-4, "premise: the backdrop beside it wrote one");
 }
 
-/// Terrain writes no velocity either, and it does not inherit one from what
-/// it hides: a square moving *behind* a terrain wall leaves the wall's
-/// pixels with "no velocity", not the square's motion -- which TAA would
-/// otherwise use to drag the wall's history after the hidden square.
+/// Terrain writes its own velocity -- it is shaded by the mesh shader's
+/// `shade`, `fragment_velocity` included -- and does not inherit one from what
+/// it hides: a square moving *behind* a terrain wall leaves the wall's pixels
+/// with the wall's motion under a still camera, which is none, not the
+/// square's -- which TAA would otherwise use to drag the wall's history after
+/// the hidden square.
 #[test]
-fn terrain_keeps_no_velocity_over_a_hidden_moving_object() {
+fn terrain_writes_its_own_velocity_over_a_hidden_moving_object() {
     let mut h = Harness::new();
     let cube = h.cube();
-    let grey = h.two_colour_texture([120, 120, 120, 255], [120, 120, 120, 255]);
-    let weight = h.two_colour_texture([255, 0, 0, 255], [255, 0, 0, 255]);
-    let wall = bsengine_rhi_wgpu::TerrainDrawCall::new(
-        cube,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(80.0, 80.0, 0.2),
-            glam::Quat::IDENTITY,
-            Vec3::new(0.0, 0.0, -14.0),
-        ),
-        [grey; 4],
-        weight,
-    );
+    let wall = terrain_wall(&mut h, cube);
     let s = |square: Draw| Scene {
         terrain: vec![wall],
         ..scene(vec![square])
@@ -303,11 +294,58 @@ fn terrain_keeps_no_velocity_over_a_hidden_moving_object() {
         (0..WIDTH).all(|x| hidden.at(x, cy)[1] < 100),
         "premise: the wall hides the square"
     );
-    assert_eq!(
-        h.velocity()[(cy * WIDTH + cx) as usize],
-        [NONE, NONE],
-        "the wall in front of it has no velocity"
+    let [wx, wy] = h.velocity()[(cy * WIDTH + cx) as usize];
+    assert!(
+        wx.abs() < 1e-4 && wy.abs() < 1e-4,
+        "the wall in front of it is still: ({wx}, {wy})"
     );
+}
+
+/// Under a turning camera the terrain's pixels move on screen like any
+/// still surface's, and say so: the same velocity a mesh wall in its place
+/// writes. It used to write "no velocity" (camera reprojection) -- right in
+/// the long run, but not what the still test above can tell apart from zero.
+#[test]
+fn a_turning_camera_moves_the_terrain_as_it_moves_a_mesh() {
+    let mut h = Harness::new();
+    let cube = h.cube();
+    let wall = terrain_wall(&mut h, cube);
+    let look = |x: f32, terrain: bool| Scene {
+        look_at: Vec3::new(x, 0.0, 0.0),
+        terrain: if terrain { vec![wall] } else { Vec::new() },
+        ..scene(if terrain {
+            Vec::new()
+        } else {
+            vec![Draw::new(cube, Vec3::ZERO).scaled(WALL_SCALE, WALL_AT)]
+        })
+    };
+    h.render_moving(&look(0.0, false), &look(0.5, false));
+    let mesh = at(&h.velocity(), WIDTH / 2, HEIGHT / 2);
+    assert!(
+        mesh[0].abs() * WIDTH as f32 > 3.0,
+        "premise: the turn moves the mesh wall by pixels: {mesh:?}"
+    );
+    h.render_moving(&look(0.0, true), &look(0.5, true));
+    let terrain = at(&h.velocity(), WIDTH / 2, HEIGHT / 2);
+    assert!(
+        (terrain[0] - mesh[0]).abs() < 1e-4 && (terrain[1] - mesh[1]).abs() < 1e-4,
+        "the terrain moves as the mesh does: {terrain:?} against {mesh:?}"
+    );
+}
+
+const WALL_SCALE: Vec3 = Vec3::new(80.0, 80.0, 0.2);
+const WALL_AT: Vec3 = Vec3::new(0.0, 0.0, -14.0);
+
+/// A terrain chunk standing as a wall across the view, one grey layer.
+fn terrain_wall(h: &mut Harness, cube: u64) -> bsengine_rhi_wgpu::TerrainDrawCall {
+    let grey = h.two_colour_texture([120, 120, 120, 255], [120, 120, 120, 255]);
+    let weight = h.two_colour_texture([255, 0, 0, 255], [255, 0, 0, 255]);
+    bsengine_rhi_wgpu::TerrainDrawCall::new(
+        cube,
+        Mat4::from_scale_rotation_translation(WALL_SCALE, glam::Quat::IDENTITY, WALL_AT),
+        [grey; 4],
+        weight,
+    )
 }
 
 /// Under MSAA the velocity is resolved like the colour: still the square's

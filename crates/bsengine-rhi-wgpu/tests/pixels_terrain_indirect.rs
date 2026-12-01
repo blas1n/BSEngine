@@ -210,7 +210,7 @@ fn inside_a_light_probe_volume_the_terrain_takes_the_probes_light() {
         } else {
             Vec::new()
         },
-        light_probes: probes.then(|| volume.clone()),
+        light_probes: probes.then_some(volume),
         ..scene(light.clone())
     };
     let ambient = h.render(&with(true, false)).centre();

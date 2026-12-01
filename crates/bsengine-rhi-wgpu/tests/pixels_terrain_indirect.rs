@@ -11,10 +11,9 @@
 //! test changes that pixel at all (or a terrain that ignored it would match a
 //! mesh that ignored it too).
 //!
-//! The probes' captures do not draw terrain (a gap of their own), so in the
-//! probe tests both scenes hold the mesh ground, and the terrain scene lays
-//! the chunk a millimetre above it: the camera sees the chunk, the captures
-//! see the same mesh in both.
+//! In the probe tests the ground is in the probes' captures too, as a chunk
+//! in one scene and as the mesh in the other: the two match only if the
+//! captures draw the terrain as they draw the mesh (`TERRAIN_CAPTURE_WGSL`).
 
 mod common;
 
@@ -204,9 +203,13 @@ fn inside_a_light_probe_volume_the_terrain_takes_the_probes_light() {
         ..Default::default()
     };
     let with = |terrain: bool, probes: bool| Scene {
-        draws: vec![g.mesh(TERRAIN_ROUGHNESS, 0.0), glow()],
+        draws: if terrain {
+            vec![glow()]
+        } else {
+            vec![g.mesh(TERRAIN_ROUGHNESS, 0.0), glow()]
+        },
         terrain: if terrain {
-            vec![g.terrain(0.001, None)]
+            vec![g.terrain(0.0, None)]
         } else {
             Vec::new()
         },
@@ -246,9 +249,13 @@ fn a_metallic_layer_reflects_a_reflection_probe_as_a_metal_mesh_does() {
         blend_distance: 0.0,
     };
     let with = |terrain: bool, probes: Vec<ReflectionProbeParams>| Scene {
-        draws: vec![g.mesh(51.0 / 255.0, 1.0), ceiling()],
+        draws: if terrain {
+            vec![ceiling()]
+        } else {
+            vec![g.mesh(51.0 / 255.0, 1.0), ceiling()]
+        },
         terrain: if terrain {
-            vec![g.terrain(0.001, Some(metal))]
+            vec![g.terrain(0.0, Some(metal))]
         } else {
             Vec::new()
         },

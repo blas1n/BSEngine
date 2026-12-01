@@ -11,9 +11,11 @@
 //! test changes that pixel at all (or a terrain that ignored it would match a
 //! mesh that ignored it too).
 //!
-//! In the probe tests the ground is in the probes' captures too, as a chunk
-//! in one scene and as the mesh in the other: the two match only if the
-//! captures draw the terrain as they draw the mesh (`TERRAIN_CAPTURE_WGSL`).
+//! These are about the terrain *receiving* the probes' light. What the
+//! probes see of a terrain -- their captures drawing it -- is
+//! `pixels_terrain_capture.rs`: here the glowing block and the ceiling
+//! dominate the captures, and a capture that left the ground out was
+//! measured to change neither pixel past the ±1 these compare at.
 
 mod common;
 

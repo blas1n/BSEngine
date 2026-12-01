@@ -1164,20 +1164,14 @@ fn surface(in: VertOut) -> Surface {
 "#
 );
 
-/// A lit custom shader, without the author's half: everything [`MESH_WGSL`]
-/// has except its `surface`, which is what the author wrote. A lit custom
-/// surface is therefore lit by this very text rather than by a copy of it --
-/// every feature the standard material gains, it gains.
-const MESH_LIT_WGSL: &str = concat!(
-    mesh_shading_wgsl!(),
-    material_surface_wgsl!(),
-    mesh_entry_points_wgsl!()
-);
-
-const TERRAIN_WGSL: &str = concat!(
-    mesh_shading_wgsl!(),
-    mesh_entry_points_wgsl!(),
-    r#"
+/// The terrain's `surface`: its group 3 (the layer arrays, the weights and
+/// their flags) and the layers blended into one `Surface`. A macro so the
+/// opaque pass ([`TERRAIN_WGSL`]) and the probe captures
+/// ([`TERRAIN_CAPTURE_WGSL`]) shade one terrain, as the mesh's
+/// `material_surface` is shared by the mesh shader and the capture.
+macro_rules! terrain_surface_wgsl {
+    () => {
+        r#"
 // World units one layer texture spans: the layers are mapped by world
 // position, not by the chunk's uvs, so neighbouring chunks tile seamlessly.
 const TILE_SIZE: f32 = 2.0;
@@ -1278,6 +1272,23 @@ fn surface(in: VertOut) -> Surface {
     return s;
 }
 "#
+    };
+}
+
+/// A lit custom shader, without the author's half: everything [`MESH_WGSL`]
+/// has except its `surface`, which is what the author wrote. A lit custom
+/// surface is therefore lit by this very text rather than by a copy of it --
+/// every feature the standard material gains, it gains.
+const MESH_LIT_WGSL: &str = concat!(
+    mesh_shading_wgsl!(),
+    material_surface_wgsl!(),
+    mesh_entry_points_wgsl!()
+);
+
+const TERRAIN_WGSL: &str = concat!(
+    mesh_shading_wgsl!(),
+    mesh_entry_points_wgsl!(),
+    terrain_surface_wgsl!()
 );
 
 /// The instanced shadow shaders' view of the model buffer.
@@ -1462,8 +1473,10 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 ///
 /// `LightUniform` must stay byte-identical to the copies in [`MESH_WGSL`] and
 /// [`TERRAIN_WGSL`]: all three read the same `light_buffer`.
-const PROBE_CAPTURE_WGSL: &str = concat!(
-    r#"
+macro_rules! capture_shading_wgsl {
+    () => {
+        concat!(
+            r#"
 const MAX_POINT_LIGHTS: u32 = 8u;
 const MAX_SPOT_LIGHTS: u32 = 8u;
 const PI: f32 = 3.14159265358979323846;
@@ -1545,19 +1558,25 @@ struct LightUniform {
 // sampler and the three IBL resources) and are deliberately NOT declared
 // here: an unused binding is legal, and declaring the IBL cubes is the first
 // step toward accidentally sampling them.
-// The material's maps, as `MESH_WGSL` reads them: a probe captures a surface
-// as the camera sees it. Without them a normal-mapped wall was captured
+// Group 3 is the surface's own: the material's maps
+// (`material_surface_wgsl`) for a mesh, the layer arrays
+// (`terrain_surface_wgsl`) for the terrain. A probe captures a surface as
+// the camera sees it: without the maps a normal-mapped wall was captured
 // flat, a metal by its ORM map captured as the factor's, and an emissive
 // map's dark texels captured glowing -- what the probe then lit or
-// reflected was a different material from the one on screen.
-@group(3) @binding(0) var t_diffuse: texture_2d<f32>;
-@group(3) @binding(1) var s_diffuse: sampler;
-@group(3) @binding(2) var t_normal: texture_2d<f32>;
-@group(3) @binding(3) var s_normal: sampler;
-@group(3) @binding(4) var t_orm: texture_2d<f32>;
-@group(3) @binding(5) var s_orm: sampler;
-@group(3) @binding(6) var t_emissive: texture_2d<f32>;
-@group(3) @binding(7) var s_emissive: sampler;
+// reflected was a different material from the one on screen. Without the
+// terrain's own capture the ground was the chunk's plain-mesh copy, white.
+
+// What a surface is before any light touches it -- `MESH_WGSL`'s `Surface`,
+// field for field, so the same `surface` functions fill both.
+struct Surface {
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    occlusion: f32,
+    emissive: vec3<f32>,
+};
 
 struct VertIn {
     @location(0) pos: vec3<f32>,
@@ -1706,20 +1725,17 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 }
 @fragment
 fn fs_capture(in: VertOut) -> @location(0) vec4<f32> {
-    var n = normalize(in.world_normal);
-    // `normal_scale` is per draw, so the branch is uniform.
-    if (model_data.normal_scale != 0.0) {
-        n = normal_mapped(n, in.world_tangent, in.uv, model_data.normal_scale);
-    }
+    // The surface as the opaque pass has it -- the material's maps, or the
+    // terrain's layers -- without the decals, which are screen-space and
+    // have no buffer from a probe's point of view.
+    let s = surface(in);
+    let n = s.normal;
     // The "eye" for this capture is the probe itself: what the probe records
     // is the radiance leaving each surface *toward the probe*.
     let v = normalize(capture.probe_pos - in.world_pos);
-    let albedo = textureSample(t_diffuse, s_diffuse, in.uv).rgb * in.col * model_data.base_color;
-    // ORM as `MESH_WGSL` applies it: G and B scale the factors (glTF); white,
-    // the default, decodes to exactly 1.0 and changes nothing.
-    let orm = textureSample(t_orm, s_orm, in.uv).rgb;
-    let metallic = model_data.metallic * orm.b;
-    let roughness = max(model_data.roughness * orm.g, 0.04);
+    let albedo = s.albedo;
+    let metallic = s.metallic;
+    let roughness = max(s.roughness, 0.04);
     let f0 = mix(vec3<f32>(0.04, 0.04, 0.04), albedo, metallic);
     let n_dot_v = max(dot(n, v), 0.0001);
     let lit = shadow_factor(in.world_pos);
@@ -1788,17 +1804,34 @@ fn fs_capture(in: VertOut) -> @location(0) vec4<f32> {
     // MESH_WGSL has at this exact point: see this shader's doc comment.
     // Occlusion darkens it, as it darkens `MESH_WGSL`'s indirect light: the
     // flat ambient is light from everywhere, which is what occlusion blocks.
-    let occlusion = mix(1.0, orm.r, model_data.occlusion_strength);
+    let occlusion = s.occlusion;
     let ambient_term = light.ambient * albedo * occlusion;
-    let emitted = model_data.emissive * textureSample(t_emissive, s_emissive, in.uv).rgb;
+    let emitted = s.emissive;
     let color = ambient_term + lo + emitted;
     return vec4<f32>(color, 1.0);
 }
 "#,
-    normal_map_wgsl!(),
-    crate::cookie::cookie_wgsl!(),
-    crate::spot_shadow::spot_shadow_wgsl!()
+            crate::cookie::cookie_wgsl!(),
+            crate::spot_shadow::spot_shadow_wgsl!()
+        )
+    };
+}
+
+/// [`capture_shading_wgsl`] for a mesh: the material's maps.
+const PROBE_CAPTURE_WGSL: &str = concat!(
+    capture_shading_wgsl!(),
+    material_surface_wgsl!(),
+    r#"
+fn surface(in: VertOut) -> Surface {
+    return material_surface(in);
+}
+"#
 );
+
+/// [`capture_shading_wgsl`] for the terrain: its layers, through the same
+/// `surface` the terrain's opaque pass shades ([`terrain_surface_wgsl`]).
+/// Group 3 is the terrain's own, so it is a pipeline of its own.
+const TERRAIN_CAPTURE_WGSL: &str = concat!(capture_shading_wgsl!(), terrain_surface_wgsl!());
 
 /// The skybox, drawn as the background of every probe capture face.
 ///
@@ -2220,6 +2253,16 @@ pub struct ProbeVolumeParams {
 }
 
 /// Where [`WgpuSurface::capture_cube_faces`] renders to, and how.
+/// A terrain chunk as the probe captures draw it: its mesh, the model-buffer
+/// slot `render_frame` wrote its matrix into (`terrain_plan`) and its layer
+/// group (`terrain_bind_groups`) -- what the opaque pass draws it with.
+#[derive(Clone, Copy)]
+struct TerrainCapture<'a> {
+    mesh_id: u64,
+    slot: usize,
+    group: &'a wgpu::BindGroup,
+}
+
 struct CubeCaptureTarget<'a> {
     /// Six layers per captured position.
     texture: &'a wgpu::Texture,
@@ -2227,6 +2270,8 @@ struct CubeCaptureTarget<'a> {
     depth_view: &'a wgpu::TextureView,
     /// The mesh pipeline; its front face must match `flip_y`.
     pipeline: &'a wgpu::RenderPipeline,
+    /// The terrain's, the same way (`TERRAIN_CAPTURE_WGSL`).
+    terrain_pipeline: &'a wgpu::RenderPipeline,
     /// Lay the faces out in the hardware cube convention.
     flip_y: bool,
 }
@@ -3550,6 +3595,59 @@ fn ssr_normal_desc<'a>(
     }
 }
 
+/// A probe capture's pipeline: the scene drawn from a probe into one face of
+/// its capture (`PROBE_CAPTURE_FORMAT`), with the opaque mesh pipeline's
+/// culling and depth rules -- a probe should see the scene the camera sees.
+/// `front_face` is `Cw` for a reflection capture, whose clip-space Y flip
+/// mirrors every triangle (see where `reflection_capture_pipeline` is
+/// built). One description for the material's and the terrain's captures,
+/// light probe and reflection probe alike, so the four cannot drift.
+///
+/// Only the first vertex buffer: `vs_capture` reads no last-frame position.
+fn capture_pipeline_desc<'a>(
+    label: &'a str,
+    module: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::PipelineLayout,
+    front_face: wgpu::FrontFace,
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_capture"),
+            buffers: &MESH_VERTEX_BUFFERS[..1],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_capture"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: PROBE_CAPTURE_FORMAT,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            front_face,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    }
+}
+
 /// The opaque pass, for the standard material and a lit custom shader's
 /// `module` (see [`ssr_normal_desc`]).
 fn opaque_mesh_desc<'a>(
@@ -4142,6 +4240,10 @@ pub struct WgpuSurface {
     terrain_pipeline_msaa: Option<std::sync::Arc<wgpu::RenderPipeline>>,
     /// The terrain's [`Self::ssr_normal_pipeline`]: its own group 3.
     terrain_ssr_normal_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// The terrain's `probe_capture_pipeline` and
+    /// `reflection_capture_pipeline` (`TERRAIN_CAPTURE_WGSL`).
+    terrain_probe_capture_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    terrain_reflection_capture_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     terrain_bgl: std::sync::Arc<wgpu::BindGroupLayout>,
     /// The terrain's layers, each kind as one array (`crate::terrain_layers`).
     terrain_layers: crate::terrain_layers::TerrainLayerArrays,
@@ -6408,45 +6510,12 @@ impl WgpuSurface {
                 ],
                 immediate_size: 0,
             });
-        let probe_capture_pipeline =
-            device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("probe capture pipeline"),
-                layout: Some(&probe_capture_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &probe_capture_shader,
-                    entry_point: Some("vs_capture"),
-                    buffers: &[Some(vertex_buffer_layout.clone())],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &probe_capture_shader,
-                    entry_point: Some("fs_capture"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: PROBE_CAPTURE_FORMAT,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                // Same culling and depth rules as the opaque mesh pipeline: a
-                // probe should see the scene the camera sees.
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: Some(wgpu::Face::Back),
-                    front_face: wgpu::FrontFace::Ccw,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
+        let probe_capture_pipeline = device.cached_render_pipeline(&capture_pipeline_desc(
+            "probe capture pipeline",
+            &probe_capture_shader,
+            &probe_capture_pipeline_layout,
+            wgpu::FrontFace::Ccw,
+        ));
 
         // The probe capture pipeline with the winding reversed. A reflection
         // capture is *sampled as a cubemap*, so its faces must be laid out in
@@ -6459,43 +6528,12 @@ impl WgpuSurface {
         // the backs rather than the fronts. Light probes need neither: their
         // captures are read back texel by texel through
         // `probe_face_texel_direction`, never sampled as a cube.
-        let reflection_capture_pipeline =
-            device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("reflection capture pipeline"),
-                layout: Some(&probe_capture_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &probe_capture_shader,
-                    entry_point: Some("vs_capture"),
-                    buffers: &[Some(vertex_buffer_layout.clone())],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &probe_capture_shader,
-                    entry_point: Some("fs_capture"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: PROBE_CAPTURE_FORMAT,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: Some(wgpu::Face::Back),
-                    front_face: wgpu::FrontFace::Cw,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
+        let reflection_capture_pipeline = device.cached_render_pipeline(&capture_pipeline_desc(
+            "reflection capture pipeline",
+            &probe_capture_shader,
+            &probe_capture_pipeline_layout,
+            wgpu::FrontFace::Cw,
+        ));
 
         let sky_tex_bgl = device.cached_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky tex bgl"),
@@ -6730,6 +6768,40 @@ impl WgpuSurface {
             &terrain_shader,
             &terrain_ssr_normal_layout,
         ));
+        // The terrain in the probes' captures: its layers, by the capture
+        // shader's lighting (`TERRAIN_CAPTURE_WGSL`), with the capture's own
+        // group 0 and the terrain's group 3. Without it a light probe over a
+        // terrain level saw no ground at all in a scene of `TerrainDrawCall`s,
+        // and in the engine -- where every chunk is also a plain mesh in the
+        // draw list -- saw that copy: untextured, white.
+        let terrain_capture_shader = device.cached_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain capture shader"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_CAPTURE_WGSL.into()),
+        });
+        let terrain_capture_layout =
+            device.cached_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain capture pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&probe_capture_bgl),
+                    Some(&model_bgl),
+                    Some(&light_bgl),
+                    Some(&terrain_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let terrain_probe_capture_pipeline = device.cached_render_pipeline(&capture_pipeline_desc(
+            "terrain probe capture pipeline",
+            &terrain_capture_shader,
+            &terrain_capture_layout,
+            wgpu::FrontFace::Ccw,
+        ));
+        let terrain_reflection_capture_pipeline =
+            device.cached_render_pipeline(&capture_pipeline_desc(
+                "terrain reflection capture pipeline",
+                &terrain_capture_shader,
+                &terrain_capture_layout,
+                wgpu::FrontFace::Cw,
+            ));
         let terrain_pipeline_msaa = crate::msaa::variant(&device, &terrain_desc, msaa_supported);
 
         let particles =
@@ -6879,6 +6951,8 @@ impl WgpuSurface {
             terrain_pipeline,
             terrain_pipeline_msaa,
             terrain_ssr_normal_pipeline,
+            terrain_probe_capture_pipeline,
+            terrain_reflection_capture_pipeline,
             terrain_bgl,
             terrain_layers,
             terrain_layer_flags: std::collections::HashMap::new(),
@@ -7567,12 +7641,13 @@ impl WgpuSurface {
     /// `model_buffer`** -- `render_frame` writes both before it reaches any
     /// pass, and a capture reuses them rather than duplicating that work.
     ///
-    /// Terrain chunks are not captured. They take a different group-3 layout
-    /// than the capture pipeline is built for, and terrain is ground: it
-    /// receives bounced light far more than it contributes it.
+    /// Terrain chunks are captured through their own pipeline
+    /// (`TERRAIN_CAPTURE_WGSL`, the terrain's group 3), `terrain` being what
+    /// `render_frame` planned for its passes.
     ///
     /// Probes past [`bsengine_core::MAX_BAKED_PROBES`] are ignored, matching
     /// the capture array's fixed size.
+    #[allow(clippy::too_many_arguments)]
     fn capture_probes(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -7580,6 +7655,7 @@ impl WgpuSurface {
         draw_calls: &[(u64, Mat4, Option<u64>, MaterialParams, Option<String>)],
         registry: &GpuMeshRegistry,
         tex_registry: Option<&crate::texture::GpuTextureRegistry>,
+        terrain: &[TerrainCapture<'_>],
         positions: &[Vec3],
     ) {
         let positions = &positions[..positions.len().min(bsengine_core::MAX_BAKED_PROBES)];
@@ -7589,12 +7665,14 @@ impl WgpuSurface {
             draw_calls,
             registry,
             tex_registry,
+            terrain,
             positions,
             0..6,
             CubeCaptureTarget {
                 texture: &self.probe_capture_texture,
                 depth_view: &self.probe_capture_depth_view,
                 pipeline: &self.probe_capture_pipeline,
+                terrain_pipeline: &self.terrain_probe_capture_pipeline,
                 flip_y: false,
             },
         );
@@ -7616,6 +7694,7 @@ impl WgpuSurface {
         draw_calls: &[(u64, Mat4, Option<u64>, MaterialParams, Option<String>)],
         registry: &GpuMeshRegistry,
         tex_registry: Option<&crate::texture::GpuTextureRegistry>,
+        terrain: &[TerrainCapture<'_>],
         positions: &[Vec3],
         faces: std::ops::Range<usize>,
         target: CubeCaptureTarget,
@@ -7707,9 +7786,30 @@ impl WgpuSurface {
                     multiview_mask: None,
                 });
                 let uniform_offset = (slot as u64 * PROBE_CAPTURE_STRIDE) as u32;
-                pass.set_pipeline(target.pipeline);
                 pass.set_bind_group(0, &self.probe_capture_bind_group, &[uniform_offset]);
                 pass.set_bind_group(2, &self.light_bind_group, &[]);
+                // The terrain first, as in the opaque pass: in the engine each
+                // chunk is also a plain mesh in `draw_calls` (its entity has a
+                // `MeshRenderer`), drawn untextured and white, and drawn after
+                // the chunk it fails the depth test on the very depth the
+                // chunk wrote (`Less`). Drawn the other way round, the white
+                // copy would be what the probe saw.
+                pass.set_pipeline(target.terrain_pipeline);
+                for chunk in terrain {
+                    let Some(mesh) = registry.get(chunk.mesh_id) else {
+                        continue;
+                    };
+                    pass.set_bind_group(
+                        1,
+                        &self.model_bind_group,
+                        &[(chunk.slot as u64 * MODEL_STRIDE) as u32],
+                    );
+                    pass.set_bind_group(3, chunk.group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+                pass.set_pipeline(target.pipeline);
                 for (i, (mesh_id, _, tex_id, mat, _)) in draw_calls.iter().enumerate() {
                     if i >= MAX_OBJECTS {
                         break;
@@ -7860,6 +7960,7 @@ impl WgpuSurface {
         draw_calls: &[(u64, Mat4, Option<u64>, MaterialParams, Option<String>)],
         registry: &GpuMeshRegistry,
         tex_registry: Option<&crate::texture::GpuTextureRegistry>,
+        terrain: &[TerrainCapture<'_>],
         volume: Option<ProbeVolumeParams>,
     ) {
         let mut header = <ProbeGridHeader as bytemuck::Zeroable>::zeroed();
@@ -7877,6 +7978,7 @@ impl WgpuSurface {
                 draw_calls,
                 registry,
                 tex_registry,
+                terrain,
                 &positions,
             );
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -7937,6 +8039,7 @@ impl WgpuSurface {
         draw_calls: &[(u64, Mat4, Option<u64>, MaterialParams, Option<String>)],
         registry: &GpuMeshRegistry,
         tex_registry: Option<&crate::texture::GpuTextureRegistry>,
+        terrain: &[TerrainCapture<'_>],
         probes: &[ReflectionProbeParams],
     ) {
         let probes = &probes[..probes.len().min(bsengine_core::MAX_REFLECTION_PROBES)];
@@ -7960,12 +8063,14 @@ impl WgpuSurface {
                 draw_calls,
                 registry,
                 tex_registry,
+                terrain,
                 &[probe.center],
                 0..6,
                 CubeCaptureTarget {
                     texture: &self.reflection_capture_texture,
                     depth_view: &self.reflection_capture_depth_view,
                     pipeline: &self.reflection_capture_pipeline,
+                    terrain_pipeline: &self.terrain_reflection_capture_pipeline,
                     flip_y: true,
                 },
             );
@@ -8047,6 +8152,7 @@ impl WgpuSurface {
         draw_calls: &[(u64, Mat4, Option<u64>, MaterialParams, Option<String>)],
         registry: &GpuMeshRegistry,
         tex_registry: Option<&crate::texture::GpuTextureRegistry>,
+        terrain: &[TerrainCapture<'_>],
     ) {
         let realtime: Vec<usize> = self
             .captured_reflection_probes
@@ -8078,12 +8184,14 @@ impl WgpuSurface {
             draw_calls,
             registry,
             tex_registry,
+            terrain,
             &[center],
             step.face..step.face + 1,
             CubeCaptureTarget {
                 texture: &self.reflection_capture_texture,
                 depth_view: &self.reflection_capture_depth_view,
                 pipeline: &self.reflection_capture_pipeline,
+                terrain_pipeline: &self.terrain_reflection_capture_pipeline,
                 flip_y: true,
             },
         );
@@ -8960,6 +9068,179 @@ impl WgpuSurface {
         // "clear to nothing occludes anything" is for shadows. Folding it into
         // the comparison rather than guarding the call keeps a fast_render
         // surface at zero bakes rather than one per frame.
+        // Before the probe captures below, which draw the terrain too: they
+        // need its slots written and its layer groups made, as the passes do.
+        // Terrain chunks that will actually draw, each with the model-buffer
+        // slot it uses.
+        //
+        // Computed once because the numbering *skips* chunks whose mesh or
+        // textures have not loaded. Deriving it separately in the prepass and
+        // the main pass would be the same rule implemented twice, and the two
+        // would disagree the moment one of those lookups failed -- which is not
+        // an error anywhere, just a chunk drawn with another chunk's matrix.
+        //
+        // Slots start after the ones `draw_calls` used, and stop at
+        // `MAX_OBJECTS` the same way those do.
+        let terrain_plan: Vec<(usize, usize)> = {
+            let mut plan = Vec::new();
+            let mut slot = draw_calls.len().min(MAX_OBJECTS);
+            for (i, call) in terrain_draw_calls.iter().enumerate() {
+                let (mesh_id, layer_ids, weight_id) = (&call.mesh_id, &call.layers, &call.weight);
+                if slot >= MAX_OBJECTS {
+                    break;
+                }
+                if registry.get(*mesh_id).is_none() {
+                    continue;
+                }
+                let Some(tex_reg) = tex_registry else {
+                    continue;
+                };
+                if layer_ids.iter().any(|id| tex_reg.get_view(*id).is_none())
+                    || tex_reg.get_view(*weight_id).is_none()
+                {
+                    continue;
+                }
+                plan.push((i, slot));
+                slot += 1;
+            }
+            plan
+        };
+        // Each planned chunk's group 3, made here rather than in the main
+        // pass: filling a layer array submits its own copies or draws, which
+        // have to be on the queue before the frame's encoder is, and the pass
+        // holds `self` borrowed. A chunk the plan let through has its layer
+        // and weight textures on the GPU, which is all the colour array
+        // needs; a normal map that is not (none named, or still loading) is
+        // an empty layer the flags shade flat.
+        // One per entry of `terrain_plan`, in its order: the plan already
+        // decided which chunks draw, and found the registry and each chunk's
+        // weight texture to be there.
+        let terrain_bind_groups: Vec<wgpu::BindGroup> = terrain_plan
+            .iter()
+            .map(|&(i, _)| {
+                use crate::terrain_layers::LayerKind;
+                use wgpu::util::DeviceExt;
+                let tex_reg = tex_registry.expect("the plan holds chunks only with a registry");
+                let call = &terrain_draw_calls[i];
+                let (colours, _) = self.terrain_layers.get(
+                    &self.device,
+                    &self.queue,
+                    tex_reg,
+                    LayerKind::Colour,
+                    call.layers.map(Some),
+                );
+                let (normals, has_normal) = self.terrain_layers.get(
+                    &self.device,
+                    &self.queue,
+                    tex_reg,
+                    LayerKind::Data,
+                    call.normals,
+                );
+                let (orms, has_orm) = self.terrain_layers.get(
+                    &self.device,
+                    &self.queue,
+                    tex_reg,
+                    LayerKind::Data,
+                    call.orms,
+                );
+                let flags = self
+                    .terrain_layer_flags
+                    .entry(has_normal | has_orm << 4)
+                    .or_insert_with(|| {
+                        let bits = |mask: u32| std::array::from_fn(|l| (mask >> l & 1) as f32);
+                        let uniform = TerrainLayersUniform {
+                            has_normal: bits(has_normal),
+                            has_orm: bits(has_orm),
+                        };
+                        self.device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("terrain layer flags"),
+                                contents: bytemuck::cast_slice(&[uniform]),
+                                usage: wgpu::BufferUsages::UNIFORM,
+                            })
+                    });
+                let weight = tex_reg
+                    .get_view(call.weight)
+                    .expect("the plan checked the weight texture");
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("terrain bg"),
+                    layout: &self.terrain_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&colours),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(weight),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self._sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&normals),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: flags.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&orms),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        // Arrays no chunk asked for this frame -- a terrain removed, or given
+        // other textures -- are dropped now rather than held for good.
+        self.terrain_layers.sweep();
+        // Written before any pass rather than inside the main one, so the depth
+        // prepass reads the same matrices the main pass will draw with.
+        for &(i, slot) in &terrain_plan {
+            let model_data = ModelUniformData {
+                model: terrain_draw_calls[i].model.to_cols_array_2d(),
+                // Terrain does not move: last frame's matrix is this one, so
+                // its velocity (`fragment_velocity`) is the camera's alone.
+                prev_model: terrain_draw_calls[i].model.to_cols_array_2d(),
+                metallic: 0.0,
+                roughness: 0.9,
+                _pad0: 0.0,
+                _pad1: 0.0,
+                emissive: [0.0; 3],
+                _pad2: 0.0,
+                base_color: [1.0, 1.0, 1.0],
+                opacity: 1.0,
+                // Terrain has no lightmap: `shade` reads a negative layer as
+                // none, so it lights the terrain by every light, baked or not.
+                lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
+                lightmap_layer: -1.0,
+                // Nor a material normal map: its layers' maps are laid on by
+                // world axes in its own `surface`, which reads none of these.
+                normal_scale: 0.0,
+                occlusion_strength: 0.0,
+                lightmap_directional: 0.0,
+            };
+            self.queue.write_buffer(
+                &self.model_buffer,
+                slot as u64 * MODEL_STRIDE,
+                bytemuck::cast_slice(&[model_data]),
+            );
+        }
+
+        // The planned chunks as the captures draw them: mesh, slot, layers.
+        let terrain_captures: Vec<TerrainCapture<'_>> = terrain_plan
+            .iter()
+            .zip(&terrain_bind_groups)
+            .map(|(&(i, slot), group)| TerrainCapture {
+                mesh_id: terrain_draw_calls[i].mesh_id,
+                slot,
+                group,
+            })
+            .collect();
+
         // --- realtime probe volume ---
         // Here for the reason the bake below is: the light and model
         // uniforms are written, the frame's encoder does not exist yet, and
@@ -9075,7 +9356,14 @@ impl WgpuSurface {
             if let Some(gi) = &mut self.realtime_gi {
                 gi.reset();
             }
-            self.bake_probes(cascades, draw_calls, registry, tex_registry, None);
+            self.bake_probes(
+                cascades,
+                draw_calls,
+                registry,
+                tex_registry,
+                &terrain_captures,
+                None,
+            );
             self.baked_probe_volume = None;
         }
 
@@ -9104,7 +9392,14 @@ impl WgpuSurface {
             }
             (None, Some(_)) if !self.realtime_gi_active => {
                 self.uploaded_bricks = None;
-                self.bake_probes(cascades, draw_calls, registry, tex_registry, None);
+                self.bake_probes(
+                    cascades,
+                    draw_calls,
+                    registry,
+                    tex_registry,
+                    &terrain_captures,
+                    None,
+                );
                 self.baked_probe_volume = None;
             }
             _ => {}
@@ -9122,7 +9417,14 @@ impl WgpuSurface {
         // colour that wall used to bleed onto it. That is the accepted cost of
         // baking once, which is what item 48 asked for.
         if self.baked_probe_volume != volume_to_bake {
-            self.bake_probes(cascades, draw_calls, registry, tex_registry, volume_to_bake);
+            self.bake_probes(
+                cascades,
+                draw_calls,
+                registry,
+                tex_registry,
+                &terrain_captures,
+                volume_to_bake,
+            );
             self.baked_probe_volume = volume_to_bake;
         }
 
@@ -9143,13 +9445,20 @@ impl WgpuSurface {
                 draw_calls,
                 registry,
                 tex_registry,
+                &terrain_captures,
                 reflections_to_capture,
             );
             self.captured_reflection_probes = reflections_to_capture.to_vec();
             self.reflection_refresh = None;
         }
         if !self.fast_render {
-            self.refresh_realtime_reflection(cascades, draw_calls, registry, tex_registry);
+            self.refresh_realtime_reflection(
+                cascades,
+                draw_calls,
+                registry,
+                tex_registry,
+                &terrain_captures,
+            );
         }
 
         // Per-frame draw-call/triangle counters for the profiler. Local to
@@ -9776,166 +10085,6 @@ impl WgpuSurface {
             let d = |i: usize| (draw_calls[i].1.w_axis.truncate() - cam_pos).length_squared();
             d(b).partial_cmp(&d(a)).unwrap_or(std::cmp::Ordering::Equal)
         });
-
-        // Terrain chunks that will actually draw, each with the model-buffer
-        // slot it uses.
-        //
-        // Computed once because the numbering *skips* chunks whose mesh or
-        // textures have not loaded. Deriving it separately in the prepass and
-        // the main pass would be the same rule implemented twice, and the two
-        // would disagree the moment one of those lookups failed -- which is not
-        // an error anywhere, just a chunk drawn with another chunk's matrix.
-        //
-        // Slots start after the ones `draw_calls` used, and stop at
-        // `MAX_OBJECTS` the same way those do.
-        let terrain_plan: Vec<(usize, usize)> = {
-            let mut plan = Vec::new();
-            let mut slot = draw_calls.len().min(MAX_OBJECTS);
-            for (i, call) in terrain_draw_calls.iter().enumerate() {
-                let (mesh_id, layer_ids, weight_id) = (&call.mesh_id, &call.layers, &call.weight);
-                if slot >= MAX_OBJECTS {
-                    break;
-                }
-                if registry.get(*mesh_id).is_none() {
-                    continue;
-                }
-                let Some(tex_reg) = tex_registry else {
-                    continue;
-                };
-                if layer_ids.iter().any(|id| tex_reg.get_view(*id).is_none())
-                    || tex_reg.get_view(*weight_id).is_none()
-                {
-                    continue;
-                }
-                plan.push((i, slot));
-                slot += 1;
-            }
-            plan
-        };
-        // Each planned chunk's group 3, made here rather than in the main
-        // pass: filling a layer array submits its own copies or draws, which
-        // have to be on the queue before the frame's encoder is, and the pass
-        // holds `self` borrowed. A chunk the plan let through has its layer
-        // and weight textures on the GPU, which is all the colour array
-        // needs; a normal map that is not (none named, or still loading) is
-        // an empty layer the flags shade flat.
-        // One per entry of `terrain_plan`, in its order: the plan already
-        // decided which chunks draw, and found the registry and each chunk's
-        // weight texture to be there.
-        let terrain_bind_groups: Vec<wgpu::BindGroup> = terrain_plan
-            .iter()
-            .map(|&(i, _)| {
-                use crate::terrain_layers::LayerKind;
-                use wgpu::util::DeviceExt;
-                let tex_reg = tex_registry.expect("the plan holds chunks only with a registry");
-                let call = &terrain_draw_calls[i];
-                let (colours, _) = self.terrain_layers.get(
-                    &self.device,
-                    &self.queue,
-                    tex_reg,
-                    LayerKind::Colour,
-                    call.layers.map(Some),
-                );
-                let (normals, has_normal) = self.terrain_layers.get(
-                    &self.device,
-                    &self.queue,
-                    tex_reg,
-                    LayerKind::Data,
-                    call.normals,
-                );
-                let (orms, has_orm) = self.terrain_layers.get(
-                    &self.device,
-                    &self.queue,
-                    tex_reg,
-                    LayerKind::Data,
-                    call.orms,
-                );
-                let flags = self
-                    .terrain_layer_flags
-                    .entry(has_normal | has_orm << 4)
-                    .or_insert_with(|| {
-                        let bits = |mask: u32| std::array::from_fn(|l| (mask >> l & 1) as f32);
-                        let uniform = TerrainLayersUniform {
-                            has_normal: bits(has_normal),
-                            has_orm: bits(has_orm),
-                        };
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("terrain layer flags"),
-                                contents: bytemuck::cast_slice(&[uniform]),
-                                usage: wgpu::BufferUsages::UNIFORM,
-                            })
-                    });
-                let weight = tex_reg
-                    .get_view(call.weight)
-                    .expect("the plan checked the weight texture");
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("terrain bg"),
-                    layout: &self.terrain_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&colours),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(weight),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self._sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&normals),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: flags.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(&orms),
-                        },
-                    ],
-                })
-            })
-            .collect();
-        // Arrays no chunk asked for this frame -- a terrain removed, or given
-        // other textures -- are dropped now rather than held for good.
-        self.terrain_layers.sweep();
-        // Written before any pass rather than inside the main one, so the depth
-        // prepass reads the same matrices the main pass will draw with.
-        for &(i, slot) in &terrain_plan {
-            let model_data = ModelUniformData {
-                model: terrain_draw_calls[i].model.to_cols_array_2d(),
-                // Terrain does not move: last frame's matrix is this one, so
-                // its velocity (`fragment_velocity`) is the camera's alone.
-                prev_model: terrain_draw_calls[i].model.to_cols_array_2d(),
-                metallic: 0.0,
-                roughness: 0.9,
-                _pad0: 0.0,
-                _pad1: 0.0,
-                emissive: [0.0; 3],
-                _pad2: 0.0,
-                base_color: [1.0, 1.0, 1.0],
-                opacity: 1.0,
-                // Terrain has no lightmap: `shade` reads a negative layer as
-                // none, so it lights the terrain by every light, baked or not.
-                lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
-                lightmap_layer: -1.0,
-                // Nor a material normal map: its layers' maps are laid on by
-                // world axes in its own `surface`, which reads none of these.
-                normal_scale: 0.0,
-                occlusion_strength: 0.0,
-                lightmap_directional: 0.0,
-            };
-            self.queue.write_buffer(
-                &self.model_buffer,
-                slot as u64 * MODEL_STRIDE,
-                bytemuck::cast_slice(&[model_data]),
-            );
-        }
 
         // --- depth prepass + decals ---
         //
@@ -13502,6 +13651,7 @@ mod tests {
                 &self.draw_calls,
                 &self.registry,
                 None,
+                &[],
                 probes,
             );
         }
@@ -13639,6 +13789,7 @@ mod tests {
                 &self.draw_calls,
                 &self.registry,
                 None,
+                &[],
                 positions,
             );
             self.surface.queue.submit(std::iter::once(encoder.finish()));

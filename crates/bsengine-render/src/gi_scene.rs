@@ -21,6 +21,9 @@ use bsengine_core::{
 };
 use glam::{Mat3, Mat4, Vec3};
 
+use crate::components::TerrainSplat;
+use crate::texture_cache::TextureCache;
+
 /// One static entity, as GI needs it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StaticRow {
@@ -31,12 +34,47 @@ pub struct StaticRow {
     /// Local to world, as the renderer draws it.
     pub model: Mat4,
     /// The material's base colour (white without a material): the albedo
-    /// light bounces with. Textures are not sampled.
+    /// light bounces with. Textures are not sampled -- except a terrain
+    /// chunk's, whose colour is nothing else ([`surface_of`]).
     pub albedo: Vec3,
     /// The material's emissive radiance.
     pub emissive: Vec3,
     /// `LightmapStatic::resolution_scale`, for the bake's packing.
     pub resolution_scale: f32,
+}
+
+/// What GI bounces light off an entity with, `(albedo, emissive)`.
+///
+/// A terrain chunk is its layers' mean colours ([`TextureCache::mean_color_of`])
+/// mixed by how much of it each covers ([`TerrainSplat::mean_weights`]), and
+/// emits nothing: what the renderer draws it with, whose terrain path reads
+/// no `Material` (white base colour, no emissive) and takes its colour from
+/// the layers alone. Before this a chunk -- an ordinary renderer to GI, its
+/// `MeshRenderer` being the white copy the shadow pass draws -- bounced
+/// white, so the ground under a probe volume lit everything above it grey
+/// whatever it was painted. A layer the cache has no mean for (an image it
+/// did not upload) counts as white, as an untextured surface does.
+///
+/// Anything else is its material's base colour and emissive, white and none
+/// without one. Its textures are not sampled: the base colour is a
+/// material's colour where the texture only details it, and a terrain's
+/// colour is all texture.
+fn surface_of(
+    mat: Option<&Material>,
+    splat: Option<&TerrainSplat>,
+    cache: Option<&TextureCache>,
+) -> (Vec3, Vec3) {
+    if let Some(splat) = splat {
+        let albedo = splat
+            .layer_texture_ids
+            .iter()
+            .zip(splat.mean_weights)
+            .map(|(&id, w)| w * cache.and_then(|c| c.mean_color_of(id)).unwrap_or(Vec3::ONE))
+            .sum();
+        return (albedo, Vec3::ZERO);
+    }
+    mat.map(|m| (*m.base_color, *m.emissive))
+        .unwrap_or((Vec3::ONE, Vec3::ZERO))
 }
 
 /// Every [`LightmapStatic`] entity with a mesh, in entity order.
@@ -48,12 +86,12 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
         &Transform,
         Option<&GlobalTransform>,
         Option<&Material>,
+        Option<&TerrainSplat>,
     )>();
+    let cache = world.get_resource::<TextureCache>();
     q.iter(world)
-        .map(|(entity, s, mesh, t, gt, mat)| {
-            let (albedo, emissive) = mat
-                .map(|m| (*m.base_color, *m.emissive))
-                .unwrap_or((Vec3::ONE, Vec3::ZERO));
+        .map(|(entity, s, mesh, t, gt, mat, splat)| {
+            let (albedo, emissive) = surface_of(mat, splat, cache);
             StaticRow {
                 entity,
                 mesh_id: mesh.mesh_id,
@@ -92,14 +130,14 @@ pub fn dynamic_rows(world: &mut World) -> Vec<DynamicRow> {
         &Transform,
         Option<&GlobalTransform>,
         Option<&Material>,
+        Option<&TerrainSplat>,
         Option<&Visible>,
     ), (Without<LightmapStatic>, Without<ExcludeFromGi>)>();
+    let cache = world.get_resource::<TextureCache>();
     q.iter(world)
         .filter(|(.., vis)| vis.map(|v| v.is_visible).unwrap_or(true))
-        .map(|(mesh, t, gt, mat, _)| {
-            let (albedo, emissive) = mat
-                .map(|m| (*m.base_color, *m.emissive))
-                .unwrap_or((Vec3::ONE, Vec3::ZERO));
+        .map(|(mesh, t, gt, mat, splat, _)| {
+            let (albedo, emissive) = surface_of(mat, splat, cache);
             DynamicRow {
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),

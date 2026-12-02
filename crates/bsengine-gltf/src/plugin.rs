@@ -505,12 +505,22 @@ fn load_gltf_assets(
                 .images
                 .iter()
                 .map(|img| {
-                    Some(tr.load_with(
+                    let settings = bsengine_core::TextureImportSettings::default();
+                    let id = tr.load_with(img.width, img.height, &img.rgba, settings);
+                    // Its mean colour, for GI's tracers, which sample no
+                    // texture: a model's colour is mostly its base colour
+                    // texture, and its factor alone -- white by default --
+                    // bounced every imported model grey.
+                    let mean = bsengine_render::texture_cache::mean_linear_rgba(
                         img.width,
                         img.height,
                         &img.rgba,
-                        bsengine_core::TextureImportSettings::default(),
-                    ))
+                        settings.srgb,
+                    );
+                    if let (Some(cache), Some(mean)) = (texture_cache.as_mut(), mean) {
+                        cache.record_mean(id, mean);
+                    }
+                    Some(id)
                 })
                 .collect()
         } else {
@@ -2108,6 +2118,105 @@ mod tests {
         assert!(
             registry.get_settings(emissive).unwrap().srgb,
             "the emissive map is colour"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A glTF's embedded images reach the GPU outside the texture cache, so
+    /// their mean colours are recorded with it: realtime GI then bounces the
+    /// model with its base colour factor times its texture's mean -- here
+    /// (0.5, 1, 1) times the image's sRGB (128, 128, 255), linear (0.216,
+    /// 0.216, 1) -- and its emissive factor times its emissive image's.
+    /// Without the record, both are the factors alone.
+    #[test]
+    fn realtime_gi_bounces_a_gltf_with_its_embedded_textures_colours() {
+        // One texel, sRGB (128, 128, 255, 255).
+        const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoaPj/HwAGggL/s75RMwAAAABJRU5ErkJggg==";
+        fn f32s(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        let mut buffer = f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        buffer.extend(f32s(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]));
+        let gltf = format!(
+            r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0]}}],
+  "nodes": [{{"mesh": 0}}],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "material": 0}}]}}],
+  "materials": [{{
+    "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}, "baseColorFactor": [0.5, 1, 1, 1]}},
+    "emissiveTexture": {{"index": 0}},
+    "emissiveFactor": [1, 0.5, 1]
+  }}],
+  "textures": [{{"source": 0}}],
+  "images": [{{"uri": "data:image/png;base64,{PNG_1X1}"}}],
+  "buffers": [{{"byteLength": 60, "uri": "data:application/octet-stream;base64,{}"}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+    {{"buffer": 0, "byteOffset": 36, "byteLength": 24}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}}
+  ]
+}}"#,
+            crate::loader::base64(&buffer)
+        );
+        let dir = std::env::temp_dir().join(format!("bsengine-gltf-gi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("gi.gltf");
+        std::fs::write(&file, gltf).unwrap();
+
+        let mut app = new_app();
+        app.insert_resource(bsengine_core::ProjectDir(
+            dir.to_string_lossy().into_owned(),
+        ));
+        app.add_plugins(bsengine_asset::AssetPlugin);
+        app.add_plugins(WgpuRHIPlugin::windowed());
+        app.add_plugins(GltfPlugin);
+        app.init_resource::<bsengine_render::texture_cache::TextureCache>();
+        insert_headless_gpu_registries(&mut app);
+        let e = app
+            .world_mut()
+            .spawn(GltfAsset::new(file.to_str().unwrap().to_owned()))
+            .id();
+        for _ in 0..200 {
+            app.update();
+            if app.world().get::<GltfLoaded>(e).is_some() {
+                break;
+            }
+        }
+        let material = app
+            .world()
+            .get::<Material>(e)
+            .expect("the triangle spawned");
+        assert!(
+            material.texture_id.is_some(),
+            "premise: a base colour texture"
+        );
+        assert!(
+            !material.emissive_map.is_empty(),
+            "premise: an emissive map"
+        );
+
+        let rows = bsengine_render::gi_scene::dynamic_rows(app.world_mut());
+        assert_eq!(rows.len(), 1, "the one triangle");
+        let texel = glam::Vec3::new(0.2158, 0.2158, 1.0);
+        let (albedo, emissive) = (rows[0].albedo, rows[0].emissive);
+        assert!(
+            (albedo - glam::Vec3::new(0.5, 1.0, 1.0) * texel)
+                .abs()
+                .max_element()
+                < 1e-3,
+            "albedo {albedo}"
+        );
+        assert!(
+            (emissive - glam::Vec3::new(1.0, 0.5, 1.0) * texel)
+                .abs()
+                .max_element()
+                < 1e-3,
+            "emissive {emissive}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

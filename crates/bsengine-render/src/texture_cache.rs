@@ -74,13 +74,21 @@ impl CachedTexture {
 /// past what a tracer that shades a whole surface with one colour can tell
 /// apart. `None` for an asset with no pixels to read.
 ///
-/// What it is for: realtime GI's tracer samples no texture, so a surface
-/// whose colour is all texture -- a terrain's layers -- bounces with this.
-/// Enlighten, which Unity's realtime GI was, and Lumen's surface cache read
-/// the albedo textures too, at their own low resolution.
+/// What it is for: realtime GI's tracer, and the lightmap bake's, sample no
+/// texture, so a surface bounces with its material's colour times this --
+/// a terrain with its layers'. Enlighten, which Unity's realtime GI was, and
+/// Lumen's surface cache read the albedo textures too, at their own low
+/// resolution.
 pub fn mean_linear_color(tex: &TextureAsset, srgb: bool) -> Option<Vec3> {
-    let (w, h) = (tex.width as usize, tex.height as usize);
-    if w == 0 || h == 0 || tex.data.len() < w * h * 4 {
+    mean_linear_rgba(tex.width, tex.height, &tex.data, srgb)
+}
+
+/// [`mean_linear_color`] of pixels that are not an asset: `rgba`, RGBA8, row
+/// by row -- what an uploader outside this cache (a glTF's embedded images)
+/// hands [`TextureCache::record_mean`].
+pub fn mean_linear_rgba(width: u32, height: u32, rgba: &[u8], srgb: bool) -> Option<Vec3> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
         return None;
     }
     let decode: [f32; 256] = std::array::from_fn(|i| {
@@ -99,7 +107,7 @@ pub fn mean_linear_color(tex: &TextureAsset, srgb: bool) -> Option<Vec3> {
     for y in (0..h).step_by(step_y) {
         for x in (0..w).step_by(step_x) {
             let i = (y * w + x) * 4;
-            let px = &tex.data[i..i + 3];
+            let px = &rgba[i..i + 3];
             sum += Vec3::new(
                 decode[px[0] as usize],
                 decode[px[1] as usize],
@@ -147,6 +155,9 @@ pub struct TextureCache {
     /// The current locale's replacements, original -> replacement, by
     /// project path ([`Self::set_localized_assets`]).
     localized: HashMap<String, String>,
+    /// Mean colours of textures uploaded elsewhere, by GPU id
+    /// ([`Self::record_mean`]).
+    recorded_means: HashMap<u64, Vec3>,
 }
 
 impl TextureCache {
@@ -169,14 +180,26 @@ impl TextureCache {
     }
 
     /// The mean colour (linear) of the colour upload whose GPU id is `id`
-    /// ([`mean_linear_color`]): what realtime GI shades a terrain layer with.
-    /// `None` for an id this cache did not upload as colour -- a video's
-    /// frame, a model's embedded image -- or one not uploaded yet.
+    /// ([`mean_linear_color`]): what GI multiplies a material's colour by,
+    /// and mixes a terrain's from. An upload of this cache's, or one another
+    /// uploader recorded ([`Self::record_mean`]). `None` for anything else --
+    /// a video's frame -- or one not uploaded yet: GI then takes it as white.
     pub fn mean_color_of(&self, id: u64) -> Option<Vec3> {
         self.by_path
             .values()
             .find(|c| c.id == Some(id))
             .and_then(|c| c.mean)
+            .or_else(|| self.recorded_means.get(&id).copied())
+    }
+
+    /// Records the mean colour of a texture uploaded outside this cache, so
+    /// [`Self::mean_color_of`] knows it: a glTF's embedded images go straight
+    /// to the registry, and a model's base colour is mostly its texture --
+    /// left out, every imported model would bounce its untextured factor,
+    /// white by glTF's default. Again under the same id replaces it (a
+    /// reload uploads afresh).
+    pub fn record_mean(&mut self, id: u64, mean: Vec3) {
+        self.recorded_means.insert(id, mean);
     }
 
     /// Names a texture already on the GPU, so a material can name it like a
@@ -1445,6 +1468,79 @@ mod tests {
             ..tex
         };
         assert_eq!(mean_linear_color(&empty, true), None);
+    }
+
+    /// Realtime GI bounces a material as the mesh shader draws it, averaged:
+    /// its base colour times its texture's mean, its emissive times its
+    /// emissive map's. Before, a textured material bounced its factor alone
+    /// -- here (0.5, 1, 1) instead of (0.5, 0.503, 0) -- and a half-black
+    /// emissive map glowed as if it were white all over.
+    #[test]
+    fn realtime_gi_takes_a_materials_texture_and_emissive_map_into_account() {
+        let dir = std::env::temp_dir().join(format!("bse_render_gi_mat_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 188, 0, 255]))
+            .save(dir.join("assets/albedo.png"))
+            .unwrap();
+        image::RgbaImage::from_fn(2, 1, |x, _| {
+            image::Rgba(if x == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            })
+        })
+        .save(dir.join("assets/glow.png"))
+        .unwrap();
+        let dir = dir.to_string_lossy().replace('\\', "/");
+
+        let mut app = new_app();
+        app.insert_resource(bsengine_core::ProjectDir(dir.clone()));
+        app.add_plugins(bsengine_asset::AssetPlugin);
+        with_gpu(&mut app);
+        app.init_resource::<TextureCache>();
+        app.add_systems(bevy_app::Update, resolve_texture_paths);
+        let e = app
+            .world_mut()
+            .spawn((
+                MeshRenderer { mesh_id: 7 },
+                Transform::default(),
+                Material {
+                    base_color: Vec3::new(0.5, 1.0, 1.0).into(),
+                    emissive: Vec3::new(2.0, 4.0, 6.0).into(),
+                    emissive_map: format!("{dir}/assets/glow.png"),
+                    ..Default::default()
+                },
+                TexturePath(format!("{dir}/assets/albedo.png")),
+            ))
+            .id();
+        for _ in 0..60 {
+            app.update();
+        }
+        let material = app.world().get::<Material>(e).unwrap();
+        assert!(
+            material.texture_id.is_some(),
+            "premise: the texture resolved"
+        );
+        assert!(
+            app.world()
+                .resource::<TextureCache>()
+                .id_for(&material.emissive_map)
+                .is_some(),
+            "premise: the emissive map uploaded"
+        );
+
+        let rows = crate::gi_scene::dynamic_rows(app.world_mut());
+        assert_eq!(rows.len(), 1);
+        let (albedo, emissive) = (rows[0].albedo, rows[0].emissive);
+        assert!(
+            (albedo - Vec3::new(0.5, 0.5029, 0.0)).abs().max_element() < 1e-3,
+            "albedo {albedo}"
+        );
+        assert!(
+            (emissive - Vec3::new(1.0, 2.0, 3.0)).abs().max_element() < 1e-3,
+            "emissive {emissive}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The mean colour outlives the pixels it was taken from -- released

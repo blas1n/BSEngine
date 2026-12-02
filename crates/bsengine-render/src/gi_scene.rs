@@ -33,11 +33,11 @@ pub struct StaticRow {
     pub mesh_id: u64,
     /// Local to world, as the renderer draws it.
     pub model: Mat4,
-    /// The material's base colour (white without a material): the albedo
-    /// light bounces with. Textures are not sampled -- except a terrain
-    /// chunk's, whose colour is nothing else ([`surface_of`]).
+    /// The albedo light bounces with: the material's base colour times its
+    /// texture's mean colour (white without a material), or a terrain
+    /// chunk's layers mixed ([`surface_of`]).
     pub albedo: Vec3,
-    /// The material's emissive radiance.
+    /// The material's emissive radiance, times its emissive map's mean.
     pub emissive: Vec3,
     /// `LightmapStatic::resolution_scale`, for the bake's packing.
     pub resolution_scale: f32,
@@ -55,10 +55,15 @@ pub struct StaticRow {
 /// whatever it was painted. A layer the cache has no mean for (an image it
 /// did not upload) counts as white, as an untextured surface does.
 ///
-/// Anything else is its material's base colour and emissive, white and none
-/// without one. Its textures are not sampled: the base colour is a
-/// material's colour where the texture only details it, and a terrain's
-/// colour is all texture.
+/// Anything else is its material as the mesh shader draws it, averaged: the
+/// base colour times its texture's mean colour, and the emissive times its
+/// emissive map's -- white and none without a material, and a texture the
+/// cache has no mean for counts as white. Before the texture was counted,
+/// every model whose colour was its texture bounced its factor alone: a
+/// glTF's is white by default, so a red brick wall lit the room grey, and
+/// an emissive map that is mostly black glowed over its whole surface.
+/// The tracers sample no texture, so the mean is what they get; the
+/// renderer's other multiplier, the vertex colour, is not counted.
 fn surface_of(
     mat: Option<&Material>,
     splat: Option<&TerrainSplat>,
@@ -73,8 +78,20 @@ fn surface_of(
             .sum();
         return (albedo, Vec3::ZERO);
     }
-    mat.map(|m| (*m.base_color, *m.emissive))
-        .unwrap_or((Vec3::ONE, Vec3::ZERO))
+    let Some(m) = mat else {
+        return (Vec3::ONE, Vec3::ZERO);
+    };
+    let mean = |id: Option<u64>| {
+        id.and_then(|id| cache?.mean_color_of(id))
+            .unwrap_or(Vec3::ONE)
+    };
+    let emissive_map = (!m.emissive_map.is_empty())
+        .then(|| cache?.id_for(&m.emissive_map))
+        .flatten();
+    (
+        *m.base_color * mean(m.texture_id),
+        *m.emissive * mean(emissive_map),
+    )
 }
 
 /// Every [`LightmapStatic`] entity with a mesh, in entity order.

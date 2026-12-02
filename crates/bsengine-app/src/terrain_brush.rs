@@ -359,7 +359,12 @@ fn default_splatmap_path(heightmap_path: &str) -> String {
 fn preview_terrain_brush_stroke(
     inspector: Option<Res<InspectorState>>,
     terrain_query: Query<(Entity, &Terrain, &Transform), With<TerrainChunksGenerated>>,
-    chunk_query: Query<(&Transform, &MeshRenderer, &TerrainSplat, &TerrainChunkOf)>,
+    mut chunk_query: Query<(
+        &Transform,
+        &MeshRenderer,
+        &mut TerrainSplat,
+        &TerrainChunkOf,
+    )>,
     mut edit_state: ResMut<TerrainBrushEditState>,
     mut mesh_registry: Option<ResMut<GpuMeshRegistry>>,
     mut tex_registry: Option<ResMut<GpuTextureRegistry>>,
@@ -534,7 +539,7 @@ fn preview_terrain_brush_stroke(
             );
             let chunks_x = params.chunk_count.0;
 
-            for (chunk_transform, _mesh_renderer, splat, chunk_of) in chunk_query.iter() {
+            for (chunk_transform, _mesh_renderer, mut splat, chunk_of) in chunk_query.iter_mut() {
                 if chunk_of.0 != terrain_entity {
                     continue;
                 }
@@ -556,6 +561,10 @@ fn preview_terrain_brush_stroke(
                 ) {
                     warn!("[terrain-brush] failed to upload preview weights for a touched chunk");
                 }
+                // What realtime GI bounces off the chunk follows the paint, as
+                // the drawn layers do: left as spawned, a chunk painted from
+                // grass to snow would keep lighting its surroundings green.
+                splat.mean_weights = TerrainSplat::mean_weights_of(&chunk.splat_weights);
             }
         }
     }
@@ -1186,6 +1195,69 @@ mod tests {
         assert!(
             mesh_registry.get(mesh_id).is_some(),
             "the touched chunk's mesh must still be registered after preview updates"
+        );
+    }
+
+    /// Painting a chunk changes what realtime GI bounces off it, as it
+    /// changes what is drawn: a stroke of the snow layer over a grass chunk
+    /// moves the chunk's GI albedo toward the snow layer's colour. Left as
+    /// spawned, the ground would keep lighting its surroundings green.
+    #[test]
+    fn painting_a_chunk_moves_its_gi_albedo_toward_the_painted_layer() {
+        let mut app = brush_test_app();
+        let terrain_entity =
+            spawn_flat_terrain(&mut app, "paint-gi", 4, 4, 2_000, (1, 1), 10.0, 20.0);
+        run_until_generated(&mut app, terrain_entity);
+
+        let (mesh_id, snow_id, weights_before) = {
+            let mut q = app.world_mut().query::<(&MeshRenderer, &TerrainSplat)>();
+            let (m, s) = q.iter(app.world()).next().expect("one chunk");
+            (m.mesh_id, s.layer_texture_ids[3], s.mean_weights)
+        };
+        assert!(
+            weights_before[3] < 0.1,
+            "premise: a low, flat terrain is barely snow ({weights_before:?})"
+        );
+        let snow = app
+            .world()
+            .resource::<bsengine_render::texture_cache::TextureCache>()
+            .mean_color_of(snow_id)
+            .expect("premise: the snow layer's colour is known");
+        let gi_albedo = |app: &mut bevy_app::App| {
+            bsengine_render::gi_scene::dynamic_rows(app.world_mut())
+                .into_iter()
+                .find(|r| r.mesh_id == mesh_id)
+                .expect("realtime GI traces the chunk")
+                .albedo
+        };
+        let before = gi_albedo(&mut app);
+
+        {
+            let mut insp = app.world_mut().resource_mut::<InspectorState>();
+            insp.terrain_brush_settings.kind = TerrainBrushKind::Paint { layer: 3 };
+            insp.terrain_brush_settings.radius = 20.0;
+            insp.terrain_brush_settings.strength = 1.0;
+            insp.terrain_brush_stroke = Some(TerrainBrushStroke {
+                terrain_entity_id: terrain_entity.index_u32() as u64,
+                world_pos: [5.0, 0.0, 5.0],
+            });
+        }
+        for _ in 0..5 {
+            app.update();
+        }
+
+        let weights_after = {
+            let mut q = app.world_mut().query::<&TerrainSplat>();
+            q.iter(app.world()).next().expect("one chunk").mean_weights
+        };
+        assert!(
+            weights_after[3] > weights_before[3] + 0.3,
+            "the stroke painted the chunk: {weights_before:?} -> {weights_after:?}"
+        );
+        let after = gi_albedo(&mut app);
+        assert!(
+            after.distance(snow) < before.distance(snow) - 0.05,
+            "GI albedo {before} -> {after} must move toward the snow layer's {snow}"
         );
     }
 

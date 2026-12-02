@@ -46,6 +46,11 @@ struct CachedTexture {
     /// The load of another `source`, once the locale changed under an image
     /// already on the GPU: shown, under the same id, when it lands.
     switching: Option<Switch>,
+    /// The image's mean colour as the GPU copy decodes it (linear), taken
+    /// from the pixels each time they are uploaded ([`mean_linear_color`]).
+    /// Kept here because they may be released right after: realtime GI asks
+    /// for it every frame ([`TextureCache::mean_color_of`]), long after.
+    mean: Option<Vec3>,
 }
 
 impl CachedTexture {
@@ -56,8 +61,54 @@ impl CachedTexture {
             reloading: false,
             source,
             switching: None,
+            mean: None,
         }
     }
+}
+
+/// `tex`'s mean colour, linear: each texel decoded as the GPU decodes the
+/// upload (`srgb`, else the bytes as they are), then averaged -- not the
+/// bytes averaged and then decoded, which reads every textured surface
+/// darker than it draws. On a grid of at most 256 x 256 texels, so a 4K
+/// image costs what a 256 one does; that is a mean of 65,536 samples, far
+/// past what a tracer that shades a whole surface with one colour can tell
+/// apart. `None` for an asset with no pixels to read.
+///
+/// What it is for: realtime GI's tracer samples no texture, so a surface
+/// whose colour is all texture -- a terrain's layers -- bounces with this.
+/// Enlighten, which Unity's realtime GI was, and Lumen's surface cache read
+/// the albedo textures too, at their own low resolution.
+pub fn mean_linear_color(tex: &TextureAsset, srgb: bool) -> Option<Vec3> {
+    let (w, h) = (tex.width as usize, tex.height as usize);
+    if w == 0 || h == 0 || tex.data.len() < w * h * 4 {
+        return None;
+    }
+    let decode: [f32; 256] = std::array::from_fn(|i| {
+        let c = i as f32 / 255.0;
+        if !srgb {
+            c
+        } else if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let (step_x, step_y) = (w.div_ceil(256), h.div_ceil(256));
+    let mut sum = Vec3::ZERO;
+    let mut count = 0u32;
+    for y in (0..h).step_by(step_y) {
+        for x in (0..w).step_by(step_x) {
+            let i = (y * w + x) * 4;
+            let px = &tex.data[i..i + 3];
+            sum += Vec3::new(
+                decode[px[0] as usize],
+                decode[px[1] as usize],
+                decode[px[2] as usize],
+            );
+            count += 1;
+        }
+    }
+    Some(sum / count as f32)
 }
 
 /// A [`CachedTexture`]'s next source, loading.
@@ -115,6 +166,17 @@ impl TextureCache {
             .get(path)
             .copied()
             .or_else(|| self.by_path_data.get(path).and_then(|c| c.id))
+    }
+
+    /// The mean colour (linear) of the colour upload whose GPU id is `id`
+    /// ([`mean_linear_color`]): what realtime GI shades a terrain layer with.
+    /// `None` for an id this cache did not upload as colour -- a video's
+    /// frame, a model's embedded image -- or one not uploaded yet.
+    pub fn mean_color_of(&self, id: u64) -> Option<Vec3> {
+        self.by_path
+            .values()
+            .find(|c| c.id == Some(id))
+            .and_then(|c| c.mean)
     }
 
     /// Names a texture already on the GPU, so a material can name it like a
@@ -384,6 +446,7 @@ fn poll_switch(
         }
         return false;
     }
+    let mean = mean_linear_color(tex, for_use(tex.settings, data).srgb);
     if !registry.replace_with(
         id,
         tex.width,
@@ -399,6 +462,7 @@ fn poll_switch(
     let Some(switch) = entry.switching.take() else {
         return false;
     };
+    entry.mean = mean;
     // The old source's handle goes with the old slot: its asset is freed
     // unless something else holds it, and hot reload follows the new file.
     entry.slot = switch.slot;
@@ -490,6 +554,7 @@ fn poll_and_upload(
                     &tex.data,
                     for_use(tex.settings, data),
                 ));
+                entry.mean = mean_linear_color(tex, for_use(tex.settings, data).srgb);
                 entry.reloading = false;
                 uploaded = true;
             }
@@ -510,7 +575,7 @@ fn poll_and_upload(
 /// not: toggling `srgb` in a `.meta` is *only* an upload change.
 pub fn reupload_modified_textures(
     mut events: bevy_ecs::prelude::MessageReader<bevy_asset::AssetEvent<TextureAsset>>,
-    cache: Res<TextureCache>,
+    mut cache: ResMut<TextureCache>,
     mut textures: ResMut<bevy_asset::Assets<TextureAsset>>,
     mut registry: Option<ResMut<GpuTextureRegistry>>,
 ) {
@@ -526,7 +591,7 @@ pub fn reupload_modified_textures(
         // Released after every copy is rebuilt, not after each: the copies of
         // an image used as colour and as data share the asset, and the second
         // would find nothing to rebuild from (and keep the pre-edit pixels).
-        let mut rebuilt: Vec<String> = Vec::new();
+        let mut rebuilt: Vec<(String, bool, Option<Vec3>)> = Vec::new();
         for (path, entry, as_data) in colour.chain(data) {
             if entry.slot.handle().id() != *id {
                 continue;
@@ -552,9 +617,20 @@ pub fn reupload_modified_textures(
                      registered; whatever samples it keeps the pre-edit pixels"
                 );
             }
-            rebuilt.push(path.clone());
+            // The edit's colour, for realtime GI: a layer repainted from
+            // grass to sand would otherwise keep bouncing green.
+            let mean = mean_linear_color(tex, for_use(tex.settings, as_data).srgb);
+            rebuilt.push((path.clone(), as_data, mean));
         }
-        for path in rebuilt {
+        for (path, as_data, mean) in rebuilt {
+            let map = if as_data {
+                &mut cache.by_path_data
+            } else {
+                &mut cache.by_path
+            };
+            if let Some(entry) = map.get_mut(&path) {
+                entry.mean = mean;
+            }
             cache.release_once_all_uploaded(&path, &mut textures);
         }
     }
@@ -1326,6 +1402,117 @@ mod tests {
     /// `release_pixels: false` keeps them, with the fresh pixels reaching
     /// the GPU first; and a later edit with the setting back on is uploaded
     /// and released again.
+    /// Each texel decoded, then averaged: black and sRGB 188 (linear 0.503)
+    /// average to 0.251 -- averaging the bytes first would give sRGB 94,
+    /// linear 0.112, a surface drawn twice as dark as GI would bounce it. A
+    /// linear (data) upload is the bytes as they are.
+    #[test]
+    fn the_mean_colour_decodes_each_texel_before_averaging() {
+        let tex = TextureAsset {
+            width: 2,
+            height: 1,
+            data: vec![0, 0, 0, 255, 188, 188, 188, 255],
+            settings: Default::default(),
+            pixels_released: false,
+        };
+        let srgb = mean_linear_color(&tex, true).unwrap();
+        assert!((srgb.x - 0.2515).abs() < 1e-3, "{srgb}");
+        let linear = mean_linear_color(&tex, false).unwrap();
+        assert!((linear.x - 188.0 / 510.0).abs() < 1e-6, "{linear}");
+        // Wider than the 256-texel grid: still every channel of every
+        // sampled texel, and the samples spread over the whole image -- a
+        // grid confined to its left half would read 0 here.
+        let wide = TextureAsset {
+            width: 1000,
+            height: 1,
+            data: (0..1000u32)
+                .flat_map(|x| {
+                    if x < 500 {
+                        [0, 0, 0, 255]
+                    } else {
+                        [255, 255, 255, 255]
+                    }
+                })
+                .collect(),
+            settings: Default::default(),
+            pixels_released: false,
+        };
+        let m = mean_linear_color(&wide, false).unwrap();
+        assert!((m.x - 0.5).abs() < 0.01, "{m}");
+        let empty = TextureAsset {
+            data: Vec::new(),
+            pixels_released: true,
+            ..tex
+        };
+        assert_eq!(mean_linear_color(&empty, true), None);
+    }
+
+    /// The mean colour outlives the pixels it was taken from -- released
+    /// after the upload, by default -- and follows an edit: realtime GI asks
+    /// for it every frame, long after either.
+    #[test]
+    fn the_mean_colour_survives_the_release_and_follows_an_edit() {
+        let mut app = test_app();
+        app.world_mut()
+            .spawn((Material::default(), TexturePath(REAL_TEXTURE.into())));
+        for _ in 0..60 {
+            app.update();
+        }
+        let cache = app.world().resource::<TextureCache>();
+        let gpu_id = cache
+            .id_for(REAL_TEXTURE)
+            .expect("premise: the texture uploaded");
+        let handle = cache.by_path[REAL_TEXTURE].slot.handle().clone();
+        let released = |app: &bevy_app::App| {
+            app.world()
+                .resource::<bevy_asset::Assets<TextureAsset>>()
+                .get(&handle)
+                .expect("the asset is loaded")
+                .pixels_released
+        };
+        assert!(released(&app), "premise: the pixels are gone");
+        let before = cache
+            .mean_color_of(gpu_id)
+            .expect("the mean was taken before they went");
+        assert_eq!(
+            cache.mean_color_of(gpu_id + 1000),
+            None,
+            "an id it never uploaded"
+        );
+
+        // An edit, as the watcher delivers it: sRGB 188 everywhere.
+        {
+            let mut textures = app
+                .world_mut()
+                .resource_mut::<bevy_asset::Assets<TextureAsset>>();
+            let mut tex = textures.get_mut(&handle).unwrap();
+            tex.width = 4;
+            tex.height = 4;
+            tex.data = [188u8, 188, 188, 255].repeat(16);
+            tex.pixels_released = false;
+        }
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(
+            released(&app),
+            "premise: released again after the re-upload"
+        );
+        let after = app
+            .world()
+            .resource::<TextureCache>()
+            .mean_color_of(gpu_id)
+            .unwrap();
+        assert!(
+            (after - Vec3::splat(0.5029)).abs().max_element() < 1e-3,
+            "the edit's colour, not the file's ({before})"
+        );
+        assert!(
+            (after - before).abs().max_element() > 0.01,
+            "premise: the file is not that grey already ({before})"
+        );
+    }
+
     #[test]
     fn release_pixels_drops_the_cpu_copy_once_the_texture_is_on_the_gpu() {
         use bsengine_core::TextureImportSettings;

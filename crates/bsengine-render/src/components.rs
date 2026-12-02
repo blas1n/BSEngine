@@ -38,6 +38,40 @@ pub struct TerrainSplat {
     /// (`Terrain::layer0_orm_path`), which keeps the terrain's own roughness
     /// and metallic and no occlusion.
     pub layer_orm_texture_ids: [Option<u64>; 4],
+    /// How much of the chunk each layer covers: its vertices' splat weights,
+    /// each normalised to sum to 1 as the shader normalises each pixel's,
+    /// then averaged ([`TerrainSplat::mean_weights_of`]). What realtime GI
+    /// bounces light off the chunk with -- the layers' mean colours mixed by
+    /// these (`gi_scene`) -- since its tracer samples no texture, and a
+    /// terrain's colour is nothing but textures: without it the chunk
+    /// bounced as white. Rewritten by the editor's paint brush along with
+    /// the weight texture.
+    pub mean_weights: [f32; 4],
+}
+
+impl TerrainSplat {
+    /// [`Self::mean_weights`] of a chunk whose vertices carry `weights`
+    /// (RGBA8, one channel per layer). A vertex whose weights are all zero
+    /// counts as the shader's would -- nothing, as `w / max(sum, eps)` is --
+    /// so it is skipped; a chunk with no weight at all is all layer 0's.
+    pub fn mean_weights_of(weights: &[[u8; 4]]) -> [f32; 4] {
+        let mut total = [0.0f32; 4];
+        let mut counted = 0u32;
+        for w in weights {
+            let sum: f32 = w.iter().map(|&c| f32::from(c)).sum();
+            if sum <= 0.0 {
+                continue;
+            }
+            for (t, &c) in total.iter_mut().zip(w) {
+                *t += f32::from(c) / sum;
+            }
+            counted += 1;
+        }
+        if counted == 0 {
+            return [1.0, 0.0, 0.0, 0.0];
+        }
+        total.map(|t| t / counted as f32)
+    }
 }
 
 /// Extra, lower-detail mesh alternatives for an entity, switched by camera
@@ -127,11 +161,30 @@ mod tests {
             layer_texture_ids: [1, 2, 3, 4],
             layer_normal_texture_ids: [None, Some(5), None, None],
             layer_orm_texture_ids: [None, None, Some(6), None],
+            mean_weights: [0.25; 4],
         };
         assert_eq!(ts.weight_texture_id, 7);
         assert_eq!(ts.layer_texture_ids, [1, 2, 3, 4]);
         assert_eq!(ts.layer_normal_texture_ids, [None, Some(5), None, None]);
         assert_eq!(ts.layer_orm_texture_ids, [None, None, Some(6), None]);
+    }
+
+    /// Each vertex counts once whatever its weights sum to -- a vertex that
+    /// is half a layer at 128 is as much that layer as one at 255 -- and an
+    /// all-zero vertex, which the shader draws as nothing, counts not at all.
+    #[test]
+    fn mean_weights_normalise_each_vertex_and_skip_empty_ones() {
+        let w = TerrainSplat::mean_weights_of(&[
+            [255, 0, 0, 0],
+            [0, 128, 0, 128],
+            [0, 0, 0, 0],
+            [0, 0, 255, 0],
+        ]);
+        let expected = [1.0 / 3.0, 1.0 / 6.0, 1.0 / 3.0, 1.0 / 6.0];
+        for (got, want) in w.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{w:?} != {expected:?}");
+        }
+        assert_eq!(TerrainSplat::mean_weights_of(&[]), [1.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]

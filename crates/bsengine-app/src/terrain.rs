@@ -408,6 +408,7 @@ fn generate_terrain_chunks(
                     layer_texture_ids: layer_ids,
                     layer_normal_texture_ids: normal_ids,
                     layer_orm_texture_ids: orm_ids,
+                    mean_weights: TerrainSplat::mean_weights_of(&chunk.splat_weights),
                 },
                 LodLevels {
                     mesh_ids: vec![lod1_mesh_id, lod2_mesh_id],
@@ -983,6 +984,92 @@ mod tests {
                 "every chunk must draw the cache's copy of each layer"
             );
         }
+    }
+
+    /// Realtime GI bounces light off each chunk with its layers' colours,
+    /// mixed by how much of it each covers -- not white, which is what the
+    /// chunk's `MeshRenderer` (the shadow pass's untextured copy) gave it.
+    ///
+    /// The splatmap paints the two left columns of a 4x4 heightmap red's
+    /// layer and the rest green's. The left chunk's vertices are columns
+    /// 0, 1, 2: two thirds red. The right chunk's are 2, 3 and 4 (read as 3,
+    /// the edge): all green. Pure primaries, so their sRGB decoding is exact
+    /// and the expected colours are exact too.
+    #[test]
+    fn realtime_gi_bounces_each_chunk_with_its_layers_colours() {
+        let mut app = test_app();
+        let heightmap = write_test_heightmap("gi-albedo", 4, 4, &[10_000u16; 16]);
+        let splat = image::RgbaImage::from_fn(4, 4, |x, _| {
+            if x < 2 {
+                image::Rgba([255, 0, 0, 0])
+            } else {
+                image::Rgba([0, 255, 0, 0])
+            }
+        });
+        let splat_path = fixture_dir().join(format!(
+            "bsengine_terrain_test_gi_albedo_splat_{}.png",
+            std::process::id()
+        ));
+        splat.save(&splat_path).expect("write the splatmap fixture");
+        let terrain_entity = app
+            .world_mut()
+            .spawn((
+                Terrain {
+                    heightmap_path: heightmap,
+                    chunk_count: (2, 1),
+                    chunk_size: 8.0,
+                    height_scale: 5.0,
+                    layer0_texture_path: write_test_texture("gi-l0", [255, 0, 0, 255]),
+                    layer1_texture_path: write_test_texture("gi-l1", [0, 255, 0, 255]),
+                    layer2_texture_path: write_test_texture("gi-l2", [0, 0, 255, 255]),
+                    layer3_texture_path: write_test_texture("gi-l3", [188, 188, 188, 255]),
+                    splatmap_path: Some(splat_path.to_str().unwrap().to_owned()),
+                    layer0_normal_path: None,
+                    layer1_normal_path: None,
+                    layer2_normal_path: None,
+                    layer3_normal_path: None,
+                    layer0_orm_path: None,
+                    layer1_orm_path: None,
+                    layer2_orm_path: None,
+                    layer3_orm_path: None,
+                },
+                Transform::default(),
+            ))
+            .id();
+        run_until_generated(&mut app, terrain_entity);
+
+        // The chunks, left to right, by their mesh -- what a GI row names.
+        let mut q = app
+            .world_mut()
+            .query_filtered::<(&Transform, &MeshRenderer), bevy_ecs::prelude::With<TerrainSplat>>();
+        let mut chunks: Vec<(f32, u64)> = q
+            .iter(app.world())
+            .map(|(t, m)| (t.position.0.x, m.mesh_id))
+            .collect();
+        chunks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(chunks.len(), 2, "premise: two chunks");
+
+        let rows = bsengine_render::gi_scene::dynamic_rows(app.world_mut());
+        let albedo_of = |mesh_id: u64| {
+            rows.iter()
+                .find(|r| r.mesh_id == mesh_id)
+                .unwrap_or_else(|| panic!("realtime GI must trace chunk mesh {mesh_id}"))
+                .albedo
+        };
+        for (mesh_id, expected) in [
+            (chunks[0].1, Vec3::new(2.0 / 3.0, 1.0 / 3.0, 0.0)),
+            (chunks[1].1, Vec3::new(0.0, 1.0, 0.0)),
+        ] {
+            let got = albedo_of(mesh_id);
+            assert!(
+                (got - expected).abs().max_element() < 1e-3,
+                "chunk mesh {mesh_id}: GI albedo {got}, expected {expected}"
+            );
+        }
+        assert!(
+            rows.iter().all(|r| r.emissive == Vec3::ZERO),
+            "a terrain emits nothing, as the renderer draws it"
+        );
     }
 
     /// A layer's normal map reaches every chunk, as the cache's *data* copy:

@@ -1952,6 +1952,7 @@ mod tests {
             layer_texture_ids: [1, 2, 3, 4],
             layer_normal_texture_ids: [Some(5), None, Some(6), None],
             layer_orm_texture_ids: [None, Some(7), None, Some(8)],
+            mean_weights: [0.25; 4],
         };
         let model = glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
         let call = super::terrain_draw_call(42, model, &splat);

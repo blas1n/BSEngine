@@ -115,8 +115,8 @@ pub fn run_bake(args: &BakeArgs) -> Result<BakeReport, String> {
     // meshes are there on the first frame; the rest came in only by the
     // grace of the two frames below. Measured: a floor's texture lands on
     // frame 1, a terrain with no normal maps on frame 2 -- the last frame
-    // the old loop gave it -- and one with them on frame 3, too late: it
-    // was baked with no ground at all.
+    // a meshes-only wait gives it -- and one with them on frame 3, too late:
+    // it would be traced with no ground at all.
     let mut ready = false;
     for _ in 0..MAX_LOAD_FRAMES {
         app.update();

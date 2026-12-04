@@ -591,9 +591,12 @@ fn a_terrain_shades_the_lightmaps_and_the_baked_probes_over_it() {
     let data = probe.data();
     let names: Vec<&str> = data.entries.iter().map(|e| e.entity.as_str()).collect();
     assert_eq!(names, ["Plate"], "the terrain has no lightmap of its own");
+    // `r` only says the board is lit at all: the CPU baker (CI's Ubuntu,
+    // with no hardware GPU) reads 0.1875 here and a GPU 0.24 -- 24
+    // samples, in RGBM steps that coarse. The ground's colour is `g`.
     let [r, g, _] = probe.lightmap_at("Plate", 0.5, 0.5);
     assert!(
-        r > 0.2 && g < 0.1 * r,
+        r > 0.1 && g < 0.1 * r,
         "under the board is the red ground, not the grey sky: ({r}, {g})"
     );
 

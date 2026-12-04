@@ -63,7 +63,8 @@ pub struct StaticRow {
 /// glTF's is white by default, so a red brick wall lit the room grey, and
 /// an emissive map that is mostly black glowed over its whole surface.
 /// The tracers sample no texture, so the mean is what they get; the
-/// renderer's other multiplier, the vertex colour, is not counted.
+/// renderer's other multiplier, the vertex colour, is per triangle, so
+/// `world_triangles` multiplies it in (the mean of each triangle's three).
 fn surface_of(
     mat: Option<&Material>,
     splat: Option<&TerrainSplat>,

@@ -1234,6 +1234,78 @@ fn a_moving_renderer_shadows_the_light_bounced_to_the_probes() {
     );
 }
 
+/// The floor quad's four vertices, each coloured `color`.
+fn coloured_floor(color: Vec3) -> Vec<Vertex> {
+    floor_quad()
+        .iter()
+        .map(|p| Vertex {
+            position: p.to_array(),
+            color: color.to_array(),
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            uv2: [0.0, 0.0],
+            tangent: [0.0; 4],
+        })
+        .collect()
+}
+
+/// A floor painted with its vertex colour bounces that colour, as the mesh
+/// shader draws it (`texture * in.col * base_color`): a white material on
+/// orange vertices (1, 0.5, 0) under the sun lights the probes above it
+/// orange -- static (the triangle's own albedo) and moving (the triangle's
+/// times the instance's, since a moving mesh's triangles are shared and its
+/// material is the instance's). Before, both bounced white: the blue the
+/// floor does not reflect was there, at the red's level.
+#[test]
+fn a_floors_vertex_colour_is_the_colour_it_bounces() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let orange = Vec3::new(1.0, 0.5, 0.0);
+    let want = rho * orange * (sun / std::f32::consts::PI + sky);
+    for moving in [false, true] {
+        let mut s = GiScene::new(Vec3::splat(sky));
+        s.lights = vec![bsengine_bake::BakeLight::Directional {
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(sun),
+            contribution: bsengine_bake::Contribution::Indirect,
+        }];
+        if moving {
+            s.add_dynamic_mesh(
+                &coloured_floor(orange),
+                &[0, 1, 2, 0, 2, 3],
+                Vec3::splat(rho),
+                Vec3::ZERO,
+            );
+        } else {
+            let mesh_id = s
+                .scene
+                .registry
+                .register(&coloured_floor(orange), &[0, 1, 2, 0, 2, 3]);
+            s.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
+                mesh_id,
+                model: Mat4::IDENTITY,
+                albedo: Vec3::splat(rho),
+                emissive: Vec3::ZERO,
+            });
+        }
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        if moving {
+            assert_eq!(
+                s.scene.surface.realtime_gi_instances(),
+                1,
+                "premise: traced as an instance"
+            );
+        }
+        let below = s.irradiance(0, Vec3::NEG_Y);
+        assert!(
+            (below.x - want.x).abs() < want.x * 0.03
+                && (below.y - want.y).abs() < want.y * 0.03
+                && below.z < want.x * 0.03,
+            "moving: {moving}: the floor bounces its vertices' orange: {below} vs {want}"
+        );
+    }
+}
+
 /// One mesh drawn by two moving entities is one tree, read back once, and
 /// each entity bounces its own material: the floor quad below glowing 2, the
 /// same quad above as a ceiling glowing 1. The triangles are shared; the

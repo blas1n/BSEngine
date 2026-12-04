@@ -24,7 +24,7 @@ pub mod trace;
 
 pub use gpu::{is_hardware, GpuBaker};
 pub use pack::{Packing, Placement};
-pub use scene::{BakeLight, BakeTriangle, Contribution, Sky};
+pub use scene::{BakeLight, BakeTriangle, Contribution, Sky, NO_LIGHTMAP};
 pub use trace::{Texel, TraceSettings};
 
 use bvh::Bvh;
@@ -163,7 +163,7 @@ pub(crate) struct Prepared {
 pub(crate) fn prepare(input: &BakeInput, settings: &BakeSettings) -> Prepared {
     let size = settings.layer_size;
     let mut areas = vec![0.0f32; input.renderers.len()];
-    for t in input.triangles {
+    for t in input.triangles.iter().filter(|t| t.renderer != NO_LIGHTMAP) {
         let [a, b, c] = t.positions;
         areas[t.renderer as usize] += 0.5 * (b - a).cross(c - a).length();
     }
@@ -237,7 +237,8 @@ fn rasterise(
     covered: &mut [Vec<bool>],
 ) -> Vec<Job> {
     let mut jobs = Vec::new();
-    for t in triangles {
+    // A `NO_LIGHTMAP` triangle is only in the tree: it has no rectangle.
+    for t in triangles.iter().filter(|t| t.renderer != NO_LIGHTMAP) {
         let pl = placements[t.renderer as usize];
         let origin = Vec2::new(pl.x as f32, pl.y as f32);
         let q = t.uv2.map(|uv| origin + uv * pl.side as f32);
@@ -448,6 +449,52 @@ mod tests {
         // Far from any rectangle the layer is black: the bake wrote only
         // where a renderer is (plus the dilated rim).
         assert_eq!(at(&out, 0, 63, 63), Vec3::ZERO);
+    }
+
+    /// A `NO_LIGHTMAP` triangle lights and shades what is baked, and is not
+    /// baked itself. A glowing red ceiling 0.5 over a floor, 200 m wide, fills
+    /// nearly all of the floor's hemisphere: the floor stores nearly pure
+    /// red where the blue sky alone gives blue. And the ceiling -- whose uv2
+    /// spans a full chart, as a terrain chunk's mesh may -- gets no
+    /// rectangle: one placement, the floor's, and nothing else written.
+    #[test]
+    fn a_triangle_with_no_lightmap_shades_the_bake_and_takes_no_texels() {
+        let mut tris = floor(0, Vec3::ZERO, Vec3::splat(0.5)).to_vec();
+        let ceiling = floor(NO_LIGHTMAP, Vec3::new(-100.0, 0.5, 100.0), Vec3::ZERO);
+        tris.extend(ceiling.map(|t| BakeTriangle {
+            // Scaled to 200 x 200 and turned to face down.
+            positions: t.positions.map(|p| {
+                Vec3::new(-100.0, 0.5, 100.0) + (p - Vec3::new(-100.0, 0.5, 100.0)) * 200.0
+            }),
+            normals: [Vec3::NEG_Y; 3],
+            emissive: Vec3::new(1.0, 0.0, 0.0),
+            ..t
+        }));
+        let sky = Sky::Uniform(Vec3::new(0.0, 0.0, 1.0));
+        let out = CpuBaker.bake(
+            &BakeInput {
+                triangles: &tris,
+                renderers: &[RendererInfo {
+                    resolution_scale: 1.0,
+                }],
+                lights: &[],
+                sky: &sky,
+            },
+            &settings(),
+        );
+        assert_eq!(out.placements.len(), 1, "only the floor is placed");
+        let pl = out.placements[0];
+        let centre = at(&out, pl.layer, pl.x + pl.side / 2, pl.y + pl.side / 2);
+        assert!(
+            centre.x > 0.95 && centre.z < 0.05,
+            "the ceiling's red, not the sky's blue: {centre}"
+        );
+        let written = out.layers[0].iter().filter(|v| **v != Vec3::ZERO).count();
+        let rim = (pl.side + 2 * (pack::PADDING + 1)).pow(2) as usize;
+        assert!(
+            written <= rim,
+            "nothing but the floor's rectangle and its rim: {written} texels"
+        );
     }
 
     /// The rim around a rectangle carries the edge's value, so bilinear

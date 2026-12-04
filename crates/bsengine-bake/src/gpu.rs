@@ -565,6 +565,50 @@ mod tests {
         }
     }
 
+    /// The GPU traces a `NO_LIGHTMAP` triangle as the CPU does: the red
+    /// glowing wall at the floor's edge (`NO_LIGHTMAP`, with a full uv2
+    /// chart) reddens the column beside it, and is given no rectangle.
+    #[test]
+    fn a_triangle_with_no_lightmap_shades_the_bake_on_the_gpu() {
+        let mut tris = floor(0, Vec3::splat(0.5)).to_vec();
+        tris.extend(
+            quad(
+                crate::NO_LIGHTMAP,
+                Vec3::new(1.01, -100.0, 100.0),
+                Vec3::new(0.0, 200.0, 0.0),
+                Vec3::new(0.0, 0.0, -200.0),
+                Vec3::ZERO,
+            )
+            .map(|t| BakeTriangle {
+                emissive: Vec3::new(1.0, 0.0, 0.0),
+                ..t
+            }),
+        );
+        let sky = Sky::Uniform(Vec3::new(0.0, 0.0, 1.0));
+        let out = baker().bake(
+            &BakeInput {
+                triangles: &tris,
+                renderers: &renderers(1),
+                lights: &[],
+                sky: &sky,
+            },
+            &settings(256, 1, false),
+        );
+        assert_eq!(out.placements.len(), 1, "only the floor is placed");
+        let p = out.placements[0];
+        let size = out.layer_size;
+        let x = p.x + p.side - 1;
+        let edge = (p.y..p.y + p.side)
+            .map(|y| out.layers[p.layer as usize][(y * size + x) as usize])
+            .sum::<Vec3>()
+            / p.side as f32;
+        // Half the hemisphere each, as the black wall's test has it.
+        assert!(
+            (edge.x - 0.5).abs() < 0.1 && (edge.z - 0.5).abs() < 0.1,
+            "half the wall's red, half the sky's blue: {edge}"
+        );
+    }
+
     /// Closed form: a tall black wall at the floor's edge hides half the
     /// cosine-weighted sky from the texels beside it. The wall is 0.01 off
     /// the floor's +X edge; the column of texels nearest it reads about 0.5.

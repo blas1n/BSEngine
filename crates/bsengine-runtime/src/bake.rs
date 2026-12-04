@@ -9,7 +9,9 @@
 //!
 //! What goes in, each converted the way the render plugin converts it for the
 //! GPU (`bsengine-render`'s `point_light_entry` and friends): every
-//! [`LightmapStatic`] entity's mesh and material, every light whose
+//! [`LightmapStatic`] entity's mesh and material, every terrain chunk (traced
+//! for its shadow and its bounce, given no lightmap: probes light a terrain),
+//! every light whose
 //! [`LightBakeMode`] is not `Realtime` (the first directional light only, as
 //! the renderer shades only the first), and the sky -- the skybox panorama if
 //! there is one, else the directional light's ambient, which is what the
@@ -107,10 +109,18 @@ pub fn run_bake(args: &BakeArgs) -> Result<BakeReport, String> {
         .resource_mut::<bsengine_core::InspectorState>()
         .play_state = bsengine_core::EditorPlayState::Stopped;
 
+    // Everything the bake reads arrives over frames: the static meshes, the
+    // terrain's chunks (spawned once its heightmap and layers have loaded),
+    // and the textures whose mean colours the surfaces bounce with. The
+    // meshes are there on the first frame; the rest came in only by the
+    // grace of the two frames below. Measured: a floor's texture lands on
+    // frame 1, a terrain with no normal maps on frame 2 -- the last frame
+    // a meshes-only wait gives it -- and one with them on frame 3, too late:
+    // it would be traced with no ground at all.
     let mut ready = false;
     for _ in 0..MAX_LOAD_FRAMES {
         app.update();
-        if missing_meshes(app.world_mut()).is_empty() {
+        if not_ready(app.world_mut()).is_empty() {
             ready = true;
             break;
         }
@@ -119,9 +129,9 @@ pub fn run_bake(args: &BakeArgs) -> Result<BakeReport, String> {
     app.update();
     app.update();
     if !ready {
-        let missing = missing_meshes(app.world_mut());
+        let missing = not_ready(app.world_mut());
         return Err(format!(
-            "these LightmapStatic entities never got a mesh: {}",
+            "these never finished loading: {}",
             missing.join(", ")
         ));
     }
@@ -278,6 +288,51 @@ fn bake_probe_volume(
     Ok(Some((name, probes)))
 }
 
+/// What the bake is still waiting for, described: [`missing_meshes`], each
+/// terrain whose chunks are not spawned yet, and each static entity's
+/// texture or emissive map still loading. A texture the cache gave up on is
+/// not waited for -- it counts as white. A terrain whose heightmap cannot
+/// load is: it asks again every frame (`generate_terrain_chunks` drops the
+/// failed request and makes a new one), so the bake names it and stops
+/// rather than baking a scene with its ground missing.
+fn not_ready(world: &mut World) -> Vec<String> {
+    use bsengine_core::{Material, TexturePath};
+    let mut out: Vec<String> = missing_meshes(world)
+        .into_iter()
+        .map(|name| format!("the mesh of '{name}'"))
+        .collect();
+
+    let mut terrains = world.query_filtered::<
+        &bsengine_scene::types::Terrain,
+        bevy_ecs::query::Without<bsengine_app::terrain::TerrainChunksGenerated>,
+    >();
+    out.extend(
+        terrains
+            .iter(world)
+            .map(|t| format!("the terrain '{}'", t.heightmap_path)),
+    );
+
+    let mut q = world.query_filtered::<(
+        Option<&bsengine_scene::Name>,
+        &Material,
+        Option<&TexturePath>,
+    ), bevy_ecs::query::With<LightmapStatic>>();
+    let cache = world.resource::<bsengine_render::texture_cache::TextureCache>();
+    for (name, m, path) in q.iter(world) {
+        let name = name.map(|n| n.0.as_str()).unwrap_or("<unnamed>");
+        if let Some(p) = path.filter(|_| m.texture_id.is_none()) {
+            if !cache.gave_up(&p.0) {
+                out.push(format!("the texture '{}' of '{name}'", p.0));
+            }
+        }
+        let map = &m.emissive_map;
+        if !map.is_empty() && cache.id_for(map).is_none() && !cache.gave_up(map) {
+            out.push(format!("the emissive map '{map}' of '{name}'"));
+        }
+    }
+    out
+}
+
 /// Static entities with no CPU mesh yet, by name. (A skinned mesh counts as
 /// arrived: it has no copy to wait for, and `gather` refuses it by name.)
 fn missing_meshes(world: &mut World) -> Vec<String> {
@@ -382,6 +437,25 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
             resolution_scale: row.resolution_scale,
         });
         out.names.push(name);
+    }
+
+    // The terrain: traced, not baked (`NO_LIGHTMAP`). Its own uv2 is never
+    // read, so a chunk needs none. In entity order, which the chunks are
+    // spawned in -- row by row of the heightmap -- so the bake's bytes do
+    // not move between runs.
+    let terrain = bsengine_render::gi_scene::terrain_rows(world);
+    let registry = world.resource::<GpuMeshRegistry>();
+    for row in terrain {
+        let (vertices, indices) = registry
+            .cpu_mesh(row.mesh_id)
+            .ok_or("a terrain chunk has no mesh copy to trace")?;
+        bsengine_render::gi_scene::world_triangles(
+            vertices,
+            indices,
+            &row,
+            bsengine_bake::NO_LIGHTMAP,
+            &mut out.triangles,
+        );
     }
     Ok(out)
 }

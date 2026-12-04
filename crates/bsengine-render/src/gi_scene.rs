@@ -121,6 +121,40 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
         .collect()
 }
 
+/// Every terrain chunk ([`TerrainSplat`]), as the lightmap bake traces it:
+/// blocking and bouncing the light the lightmaps and the baked probes are
+/// made of, with no lightmap of its own -- the probes light a terrain, as
+/// they do in Unity with "Receive GI: Light Probes". A chunk is never
+/// [`LightmapStatic`] (the engine spawns it); one marked [`ExcludeFromGi`]
+/// stays out, as realtime GI leaves it out. `resolution_scale` is unused.
+///
+/// Before this the bake saw no ground under a terrain scene: a static house
+/// on it was baked lit from below by the sky, with none of the grass's
+/// colour on its walls, and the baked probes over it likewise.
+pub fn terrain_rows(world: &mut World) -> Vec<StaticRow> {
+    let mut q = world.query_filtered::<(
+        Entity,
+        &crate::MeshRenderer,
+        &Transform,
+        Option<&GlobalTransform>,
+        &TerrainSplat,
+    ), (Without<LightmapStatic>, Without<ExcludeFromGi>)>();
+    let cache = world.get_resource::<TextureCache>();
+    q.iter(world)
+        .map(|(entity, mesh, t, gt, splat)| {
+            let (albedo, emissive) = surface_of(None, Some(splat), cache);
+            StaticRow {
+                entity,
+                mesh_id: mesh.mesh_id,
+                model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
+                albedo,
+                emissive,
+                resolution_scale: 0.0,
+            }
+        })
+        .collect()
+}
+
 /// One moving entity, as realtime GI traces it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DynamicRow {
@@ -139,8 +173,8 @@ pub struct DynamicRow {
 /// [`ExcludeFromGi`]. The default is that a renderer takes part -- Lumen's
 /// and RTXGI's, and Unreal's "Affect Dynamic Indirect Lighting" -- so a crate
 /// a script slides across the room shadows and lights the probes where it is
-/// now. (The lightmap bake reads [`static_rows`] alone: a bake cannot follow
-/// a moving thing.)
+/// now. (The lightmap bake reads [`static_rows`] and [`terrain_rows`] alone:
+/// a bake cannot follow a moving thing.)
 pub fn dynamic_rows(world: &mut World) -> Vec<DynamicRow> {
     let mut q = world.query_filtered::<(
         &crate::MeshRenderer,

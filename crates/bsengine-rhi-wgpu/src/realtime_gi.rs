@@ -501,7 +501,9 @@ fn instance_ray(i: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> InstanceRay {
 // What a hit found: the world-space face normal (turned as `trace.rs` turns
 // it), and the surface's material -- the triangle's own for the static tree,
 // the instance's for a moving mesh, whose triangles are shared by every
-// entity that draws it.
+// entity that draws it. A moving mesh's triangle albedo is its vertex
+// colour alone (`world_triangles` with a white material), which belongs to
+// the mesh and so is shared too: the instance's albedo multiplies it.
 struct HitSurface {
     n: vec3<f32>,
     albedo: vec3<f32>,
@@ -515,7 +517,7 @@ fn hit_surface(hit: Hit) -> HitSurface {
     let inst = instances[hit.instance];
     return HitSurface(
         normalize(inst.normal_to_world * tri.n.xyz),
-        inst.albedo.xyz,
+        tri.albedo.xyz * inst.albedo.xyz,
         inst.emissive.xyz,
     );
 }
@@ -916,6 +918,15 @@ pub struct RealtimeGiInput {
 /// `row`'s mesh in world space, appended to `out` as `renderer`'s triangles.
 /// The one conversion from a mesh to GI triangles: the update's, and the
 /// lightmap bake's (through `bsengine_render::gi_scene`).
+///
+/// Each triangle's albedo is `albedo` times the mean of its three vertex
+/// colours: the mesh shader multiplies the vertex colour into the base
+/// colour (`texture * in.col * base_color`), so a glTF painted with
+/// `COLOR_0` -- a red barrel whose material is white -- draws red and
+/// before this bounced white. A moving mesh's triangles are built with a
+/// white `albedo`, so they carry their vertex colour alone, and the
+/// instance's material multiplies it where a ray meets it (`hit_surface`).
+/// Emission is the material's, which the shader does not tint either.
 pub fn world_triangles(
     vertices: &[Vertex],
     indices: &[u32],
@@ -933,7 +944,12 @@ pub fn world_triangles(
             normals: [0, 1, 2]
                 .map(|k| (normal_matrix * Vec3::from(v(k).normal)).normalize_or_zero()),
             uv2: [0, 1, 2].map(|k| Vec2::from(v(k).uv2)),
-            albedo,
+            albedo: albedo
+                * ([0, 1, 2]
+                    .map(|k| Vec3::from(v(k).color))
+                    .iter()
+                    .sum::<Vec3>()
+                    / 3.0),
             emissive,
             renderer,
         });
@@ -2723,6 +2739,53 @@ pub fn build_pipelines_for_testing(
 
 #[cfg(test)]
 mod tests {
+    /// Each triangle bounces the material's albedo times the mean of its own
+    /// three vertex colours, as the GPU interpolates them across it: a red,
+    /// a green and a blue corner give a grey third of each; the second
+    /// triangle, all white, gives the material unchanged. (Not the first
+    /// vertex's colour, not one mean over the whole mesh.)
+    #[test]
+    fn a_triangle_bounces_its_vertices_mean_colour() {
+        let v = |p: [f32; 3], color: [f32; 3]| crate::mesh::Vertex {
+            position: p,
+            color,
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0; 2],
+            uv2: [0.0; 2],
+            tangent: [0.0; 4],
+        };
+        let vertices = [
+            v([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            v([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            v([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]),
+            v([5.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            v([6.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            v([5.0, 0.0, -1.0], [1.0, 1.0, 1.0]),
+        ];
+        let material = Vec3::new(0.6, 0.3, 0.9);
+        let mut out = Vec::new();
+        super::world_triangles(
+            &vertices,
+            &[0, 1, 2, 3, 4, 5],
+            Mat4::IDENTITY,
+            material,
+            Vec3::ZERO,
+            0,
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert!(
+            (out[0].albedo - material / 3.0).length() < 1e-6,
+            "{}",
+            out[0].albedo
+        );
+        assert!(
+            (out[1].albedo - material).length() < 1e-6,
+            "{}",
+            out[1].albedo
+        );
+    }
+
     /// The shader computes every table's place from the header's capacity
     /// as `ProbeGridLayout` does, written out twice (WGSL cannot call Rust):
     /// each function's formula, the brick's size and the levels. A change on

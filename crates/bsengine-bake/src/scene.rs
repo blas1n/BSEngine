@@ -31,9 +31,18 @@ pub struct BakeTriangle {
     pub albedo: Vec3,
     /// Emitted radiance, linear, as the material's `emissive`.
     pub emissive: Vec3,
-    /// Which renderer (index into the bake's renderer list) it belongs to.
+    /// Which renderer (index into the bake's renderer list) it belongs to,
+    /// or [`NO_LIGHTMAP`].
     pub renderer: u32,
 }
+
+/// [`BakeTriangle::renderer`] for a triangle that blocks and bounces light
+/// but has no lightmap of its own: it is in the tree every ray is traced
+/// through, and covers no texel of the atlas. A terrain, which the probes
+/// light (Unity's "Contribute GI" with "Receive GI: Light Probes"): left out
+/// of the bake altogether, a house on a green field baked as if it floated
+/// in the sky -- lit from below by it, and with no green on its walls.
+pub const NO_LIGHTMAP: u32 = u32::MAX;
 
 /// Whether a light's direct light is baked as well as its bounces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

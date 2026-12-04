@@ -37,6 +37,19 @@ impl Probe {
 
     /// [`Self::create`] with the sun's `bake_mode`.
     fn create_with(sun_mode: &str, extra: &str) -> Self {
+        Self::with_scene(
+            sun_mode,
+            &format!(
+                r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((position: (0.0, 0.0, 0.0), scale: (8.0, 1.0, 8.0))), {STATIC}),
+    EntityDescriptor(name: "Crate", primitive: Some(Cube), transform: Some((position: (0.0, 0.5, 0.0))), {STATIC}),
+    EntityDescriptor(name: "Ball", primitive: Some(Sphere), transform: Some((position: (3.0, 0.5, 0.0)))),
+    {extra}"#
+            ),
+        )
+    }
+
+    /// A camera, an overcast sky and a sun with `sun_mode`, then `entities`.
+    fn with_scene(sun_mode: &str, entities: &str) -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "bsengine-bake-cli-{}-{}",
@@ -54,15 +67,36 @@ impl Probe {
                 r#"SceneDescriptor(entities: [
     EntityDescriptor(name: "Camera", camera: true, transform: Some((position: (0.0, 6.0, 10.0))), look_at: Some((0.0, 0.0, 0.0))),
     EntityDescriptor(name: "Sun", directional_light: Some((direction: (-0.3, -1.0, -0.2), color: (1.0, 1.0, 1.0), ambient: (0.5, 0.5, 0.5), bake_mode: {sun_mode}))),
-    EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((position: (0.0, 0.0, 0.0), scale: (8.0, 1.0, 8.0))), {STATIC}),
-    EntityDescriptor(name: "Crate", primitive: Some(Cube), transform: Some((position: (0.0, 0.5, 0.0))), {STATIC}),
-    EntityDescriptor(name: "Ball", primitive: Some(Sphere), transform: Some((position: (3.0, 0.5, 0.0)))),
-    {extra}
+    {entities}
 ])
 "#
             ),
         );
         Self(dir)
+    }
+
+    /// A one-colour sRGB PNG at `relative` in the project.
+    fn solid_png(&self, relative: &str, rgb: [u8; 3]) {
+        let path = self.0.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
+            .save(&path)
+            .unwrap();
+    }
+
+    /// The lightmap of `entity` at its uv2 `(u, v)`, decoded (`E / PI`).
+    fn lightmap_at(&self, entity: &str, u: f32, v: f32) -> [f32; 3] {
+        let data = self.data();
+        let e = data.entries.iter().find(|e| e.entity == entity).unwrap();
+        let img = image::open(self.0.join(&e.texture)).unwrap().to_rgba8();
+        let [sx, sy, ox, oy] = e.scale_offset;
+        let (w, h) = img.dimensions();
+        let p = img.get_pixel(
+            (((ox + u * sx) * w as f32) as u32).min(w - 1),
+            (((oy + v * sy) * h as f32) as u32).min(h - 1),
+        );
+        bsengine_bake::decode_rgbm([p[0], p[1], p[2], p[3]], bsengine_core::LIGHTMAP_RGBM_RANGE)
+            .to_array()
     }
 
     fn bake(&self) -> std::process::Output {
@@ -507,5 +541,111 @@ fn a_package_carries_the_scenes_lightmaps() {
     assert!(
         String::from_utf8_lossy(meta).contains("srgb: false"),
         "and it still says linear"
+    );
+}
+
+/// A board 2 x 2, static, facing down at `y`: its lightmap is what is under it.
+fn plate(y: f32) -> String {
+    format!(
+        r#"EntityDescriptor(name: "Plate", primitive: Some(Plane), transform: Some((position: (0.0, {y}, 0.0), rotation: (1.0, 0.0, 0.0, 0.0), scale: (2.0, 1.0, 2.0))), {STATIC}),"#
+    )
+}
+
+fn assert_baked(out: &std::process::Output) {
+    assert!(
+        out.status.success(),
+        "bake failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A terrain takes part in the bake: it is not baked (no lightmap entry --
+/// the probes light it), but what is baked sees it. A board facing down
+/// over a red terrain stores the terrain's red; with no ground in the bake
+/// it would store the overcast sky below it, grey. The adaptive volume over
+/// it bakes red from below likewise.
+#[test]
+fn a_terrain_shades_the_lightmaps_and_the_baked_probes_over_it() {
+    let probe = Probe::with_scene(
+        "Indirect",
+        &format!(
+            r#"{plate}
+    EntityDescriptor(name: "Ground", transform: Some((position: (-20.0, 0.0, -20.0))), components: [("bsengine_scene::types::Terrain", "(heightmap_path: \"assets/terrain/flat.png\", chunk_count: (1, 1), chunk_size: 40.0, height_scale: 1.0, layer0_texture_path: \"assets/terrain/red.png\", layer1_texture_path: \"assets/terrain/red.png\", layer2_texture_path: \"assets/terrain/red.png\", layer3_texture_path: \"assets/terrain/red.png\", splatmap_path: None)")]),
+    EntityDescriptor(name: "Probes", transform: Some((position: (0.0, 3.0, 0.0))), components: [("bsengine_core::light_probe::LightProbeVolume", "(half_extents: (3.0, 3.0, 3.0), placement: Adaptive, update: Once, min_probe_spacing: 0.5, max_probe_spacing: 1.5)")]),"#,
+            plate = plate(1.0)
+        ),
+    );
+    probe.solid_png("assets/terrain/red.png", [255, 0, 0]);
+    image::ImageBuffer::<image::Luma<u16>, _>::from_pixel(9, 9, image::Luma([0u16]))
+        .save(probe.0.join("assets/terrain/flat.png"))
+        .unwrap();
+    assert_baked(&probe.bake());
+
+    let data = probe.data();
+    let names: Vec<&str> = data.entries.iter().map(|e| e.entity.as_str()).collect();
+    assert_eq!(names, ["Plate"], "the terrain has no lightmap of its own");
+    let [r, g, _] = probe.lightmap_at("Plate", 0.5, 0.5);
+    assert!(
+        r > 0.2 && g < 0.1 * r,
+        "under the board is the red ground, not the grey sky: ({r}, {g})"
+    );
+
+    let entry = data.probes.expect("the volume's probes were baked");
+    let bytes = std::fs::read(probe.0.join(&entry.file)).unwrap();
+    let baked = bsengine_bake::probe_bake::decode(&bytes).unwrap();
+    // E / PI facing down, as `an_adaptive_volume_is_baked_with_the_lightmaps`
+    // has it facing up, for the probes clear of the board.
+    use std::f32::consts::{FRAC_PI_4, PI};
+    let downs: Vec<glam::Vec3> = baked
+        .layout
+        .probes
+        .iter()
+        .zip(&baked.probes)
+        .filter(|(p, _)| p.position.x.abs().max(p.position.z.abs()) > 1.5 && p.position.y > 0.4)
+        .map(|(_, b)| {
+            let sh = b.sh;
+            (sh[0] * (0.282_095 * PI) - sh[1] * (0.488_603 * 2.0 * PI / 3.0)
+                + sh[6] * (0.315_392 * 2.0 * FRAC_PI_4))
+                / PI
+        })
+        .collect();
+    assert!(
+        downs.len() > 8,
+        "premise: probes clear of the board: {}",
+        downs.len()
+    );
+    let mean = downs.iter().sum::<glam::Vec3>() / downs.len() as f32;
+    // Not pure red: three SH bands cannot hold a hemisphere's sharp edge,
+    // and some of the grey sky above rings into "down" (about a fifth).
+    // With no ground it would be the sky's grey, green as red.
+    assert!(
+        mean.x > 0.2 && mean.y < 0.3 * mean.x,
+        "the probes see the red ground below them: {mean}"
+    );
+}
+
+/// The bake waits for a static entity's texture before tracing it: a board
+/// over a red-textured floor stores red. The floor's mesh is there on the
+/// first frame and its texture is not; a bake that started then -- the
+/// only wait there was -- traced the floor's untextured white.
+#[test]
+fn a_bake_waits_for_the_static_textures() {
+    let probe = Probe::with_scene(
+        "Indirect",
+        &format!(
+            r#"{plate}
+    EntityDescriptor(name: "Floor", primitive: Some(Plane), texture: Some("assets/red.png"), transform: Some((scale: (8.0, 1.0, 8.0))), {STATIC}),"#,
+            plate = plate(0.5)
+        ),
+    );
+    probe.solid_png("assets/red.png", [255, 0, 0]);
+    assert_baked(&probe.bake());
+    // Dim -- the board shades the floor under it -- but red: a white floor
+    // would give as much green as red.
+    let [r, g, _] = probe.lightmap_at("Plate", 0.5, 0.5);
+    assert!(
+        r > 0.02 && g < 0.15 * r,
+        "under the board is the red floor, not a white one: ({r}, {g})"
     );
 }

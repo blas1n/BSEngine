@@ -565,18 +565,24 @@ fn assert_baked(out: &std::process::Output) {
 /// over a red terrain stores the terrain's red; with no ground in the bake
 /// it would store the overcast sky below it, grey. The adaptive volume over
 /// it bakes red from below likewise.
+///
+/// The layer's normal map is the premise of the wait: the terrain asks for
+/// it only once its layers are up, so its chunks spawn on frame 3 -- past
+/// the two frames the bake runs after the meshes are in. Without it they
+/// come on frame 2 and the bake would see them without waiting.
 #[test]
 fn a_terrain_shades_the_lightmaps_and_the_baked_probes_over_it() {
     let probe = Probe::with_scene(
         "Indirect",
         &format!(
             r#"{plate}
-    EntityDescriptor(name: "Ground", transform: Some((position: (-20.0, 0.0, -20.0))), components: [("bsengine_scene::types::Terrain", "(heightmap_path: \"assets/terrain/flat.png\", chunk_count: (1, 1), chunk_size: 40.0, height_scale: 1.0, layer0_texture_path: \"assets/terrain/red.png\", layer1_texture_path: \"assets/terrain/red.png\", layer2_texture_path: \"assets/terrain/red.png\", layer3_texture_path: \"assets/terrain/red.png\", splatmap_path: None)")]),
+    EntityDescriptor(name: "Ground", transform: Some((position: (-20.0, 0.0, -20.0))), components: [("bsengine_scene::types::Terrain", "(heightmap_path: \"assets/terrain/flat.png\", chunk_count: (1, 1), chunk_size: 40.0, height_scale: 1.0, layer0_texture_path: \"assets/terrain/red.png\", layer1_texture_path: \"assets/terrain/red.png\", layer2_texture_path: \"assets/terrain/red.png\", layer3_texture_path: \"assets/terrain/red.png\", splatmap_path: None, layer0_normal_path: Some(\"assets/terrain/flat_normal.png\"))")]),
     EntityDescriptor(name: "Probes", transform: Some((position: (0.0, 3.0, 0.0))), components: [("bsengine_core::light_probe::LightProbeVolume", "(half_extents: (3.0, 3.0, 3.0), placement: Adaptive, update: Once, min_probe_spacing: 0.5, max_probe_spacing: 1.5)")]),"#,
             plate = plate(1.0)
         ),
     );
     probe.solid_png("assets/terrain/red.png", [255, 0, 0]);
+    probe.solid_png("assets/terrain/flat_normal.png", [128, 128, 255]);
     image::ImageBuffer::<image::Luma<u16>, _>::from_pixel(9, 9, image::Luma([0u16]))
         .save(probe.0.join("assets/terrain/flat.png"))
         .unwrap();
@@ -625,10 +631,11 @@ fn a_terrain_shades_the_lightmaps_and_the_baked_probes_over_it() {
     );
 }
 
-/// The bake waits for a static entity's texture before tracing it: a board
-/// over a red-textured floor stores red. The floor's mesh is there on the
-/// first frame and its texture is not; a bake that started then -- the
-/// only wait there was -- traced the floor's untextured white.
+/// A static entity's texture reaches the bake: a board over a red-textured
+/// floor stores red, where a white floor would give as much green. (The
+/// floor's mesh is there on the first frame and its texture a frame later,
+/// inside the two frames the bake runs after its wait -- which is why
+/// waiting for the texture too is not something this test can see.)
 #[test]
 fn a_bake_waits_for_the_static_textures() {
     let probe = Probe::with_scene(

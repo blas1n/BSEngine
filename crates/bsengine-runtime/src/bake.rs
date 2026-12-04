@@ -111,10 +111,12 @@ pub fn run_bake(args: &BakeArgs) -> Result<BakeReport, String> {
 
     // Everything the bake reads arrives over frames: the static meshes, the
     // terrain's chunks (spawned once its heightmap and layers have loaded),
-    // and the textures whose mean colours the surfaces bounce with. A bake
-    // that started on the first frame with meshes -- the only wait there
-    // was -- traced a textured wall white, since its texture was still on
-    // its way, and a terrain not at all.
+    // and the textures whose mean colours the surfaces bounce with. The
+    // meshes are there on the first frame; the rest came in only by the
+    // grace of the two frames below. Measured: a floor's texture lands on
+    // frame 1, a terrain with no normal maps on frame 2 -- the last frame
+    // the old loop gave it -- and one with them on frame 3, too late: it
+    // was baked with no ground at all.
     let mut ready = false;
     for _ in 0..MAX_LOAD_FRAMES {
         app.update();

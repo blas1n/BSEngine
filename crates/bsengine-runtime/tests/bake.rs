@@ -637,7 +637,7 @@ fn a_terrain_shades_the_lightmaps_and_the_baked_probes_over_it() {
 /// inside the two frames the bake runs after its wait -- which is why
 /// waiting for the texture too is not something this test can see.)
 #[test]
-fn a_bake_waits_for_the_static_textures() {
+fn a_static_entitys_texture_reaches_the_bake() {
     let probe = Probe::with_scene(
         "Indirect",
         &format!(

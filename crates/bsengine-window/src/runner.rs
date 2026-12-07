@@ -13,6 +13,19 @@ use crate::types::{
     WindowResized,
 };
 
+/// What [`BsWinitApp::frame`] came to, for the winit side to act on.
+#[derive(Debug, PartialEq, Eq)]
+enum Frame {
+    /// The loop has been told to end: no frame ran, none is asked for.
+    Ending,
+    /// The first frame's gate is still shut: no frame ran; ask again.
+    Waiting,
+    /// A frame ran and something asked to quit: end the loop.
+    Exit,
+    /// A frame ran.
+    Ran,
+}
+
 struct BsWinitApp {
     ecs_app: App,
     window: Option<Arc<Window>>,
@@ -141,6 +154,51 @@ impl BsWinitApp {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    /// One `RedrawRequested`'s frame, given whether the loop has already been
+    /// told to end -- everything about it but the winit calls, so a test can
+    /// drive it without an event loop (winit will not build one off the main
+    /// thread, and libtest's threads are not it).
+    ///
+    /// ⚠️ `exiting`: macOS keeps delivering `RedrawRequested` after
+    /// `event_loop.exit()` -- the ones AppKit asks for itself (winit's
+    /// `handle_redraw`) and the ones already queued, until its `cleared`
+    /// stops the app. Each used to run a whole update. A window whose GPU
+    /// surface failed at `Startup` thus ran on to `--frames`' fifth frame,
+    /// whose success replaced the error, and the process exited 0 having
+    /// logged "Quitting" (macOS CI, 2026-12-04, `window_smoke`'s
+    /// `a_window_without_a_gpu_surface_quits_with_an_error`, once in a few
+    /// runs). A loop that is ending runs no more frames.
+    fn frame(&mut self, exiting: bool) -> Frame {
+        if exiting {
+            return Frame::Ending;
+        }
+        if !self.may_update() {
+            return Frame::Waiting;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.refresh_safe_area();
+        self.ecs_app.update();
+
+        // Both of the messages' buffers, as Bevy's own runners read them, an
+        // error winning over a success beside it. Not only this update's: an
+        // exit written in `Startup` -- a window whose GPU surface could not
+        // be made -- has already been swapped into the previous buffer by
+        // `First` of the same update, and reading the current one alone let
+        // that game run on, black, to a status of 0.
+        if let Some(exit) = self.ecs_app.should_exit() {
+            // ⚠️ An error stays: a later success does not undo it. iOS
+            // ignores `exit()` (Apple's QA1561; winit's `exiting()` is always
+            // false there), so frames run on after one, and anything that
+            // asks to quit afterwards -- `--frames`, a script's `quit` --
+            // would otherwise turn a failure into a status of 0.
+            if !self.exit.is_error() {
+                self.exit = exit;
+            }
+            return Frame::Exit;
+        }
+        Frame::Ran
     }
 
     /// Whether frames may run: always once started, and before that only
@@ -384,27 +442,19 @@ impl ApplicationHandler for BsWinitApp {
                 if self.suspended {
                     return;
                 }
-                if !self.may_update() {
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
+                match self.frame(event_loop.exiting()) {
+                    Frame::Ending => return,
+                    Frame::Exit => {
+                        event_loop.exit();
+                        return;
                     }
-                    return;
-                }
-                #[cfg(any(target_os = "android", target_os = "ios"))]
-                self.refresh_safe_area();
-                self.ecs_app.update();
-
-                // Both of the messages' buffers, as Bevy's own runners read
-                // them, an error winning over a success beside it. Not only
-                // this update's: an exit written in `Startup` -- a window
-                // whose GPU surface could not be made -- has already been
-                // swapped into the previous buffer by `First` of the same
-                // update, and reading the current one alone let that game run
-                // on, black, to a status of 0.
-                if let Some(exit) = self.ecs_app.should_exit() {
-                    self.exit = exit;
-                    event_loop.exit();
-                    return;
+                    Frame::Waiting => {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                    Frame::Ran => {}
                 }
 
                 // `--suspend-after`: through the background and back, by the
@@ -508,4 +558,78 @@ pub fn winit_runner(app: App) -> AppExit {
     // The browser's loop outlives this call; nothing has exited yet.
     #[cfg(target_arch = "wasm32")]
     AppExit::Success
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::prelude::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    /// An app shaped like the failure: `Startup` asks to quit with an error,
+    /// as the renderer does when the window's GPU surface cannot be made, and
+    /// `Last` asks to quit with success on frame `success_on`, as `--frames`
+    /// does. Returns the runner state with no window -- `frame` needs none --
+    /// and a count of the updates that ran.
+    fn failing_app(success_on: u32) -> (BsWinitApp, Arc<AtomicU32>) {
+        let mut app = App::new();
+        app.add_systems(bevy_app::Startup, |mut exit: MessageWriter<AppExit>| {
+            exit.write(AppExit::error());
+        });
+        let updates = Arc::new(AtomicU32::new(0));
+        let counted = updates.clone();
+        app.add_systems(bevy_app::Last, move |mut exit: MessageWriter<AppExit>| {
+            if counted.fetch_add(1, Ordering::SeqCst) + 1 == success_on {
+                exit.write(AppExit::Success);
+            }
+        });
+        let runner = BsWinitApp {
+            ecs_app: app,
+            window: None,
+            started: false,
+            exit: AppExit::Success,
+            suspended: false,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            safe_area_pending: false,
+        };
+        (runner, updates)
+    }
+
+    /// macOS: the redraws AppKit still delivers after `exit()` run nothing,
+    /// and the error the first frame recorded is the one returned.
+    #[test]
+    fn a_loop_that_is_ending_runs_no_more_frames() {
+        let (mut runner, updates) = failing_app(5);
+        assert_eq!(runner.frame(false), Frame::Exit);
+        assert!(
+            runner.exit.is_error(),
+            "the surface's error was not recorded"
+        );
+        // What the macOS run did: four more redraws, the fifth frame's
+        // success replacing the error.
+        for _ in 0..4 {
+            assert_eq!(runner.frame(true), Frame::Ending);
+        }
+        assert_eq!(
+            updates.load(Ordering::SeqCst),
+            1,
+            "frames ran after the loop was told to end"
+        );
+        assert!(runner.exit.is_error(), "the exit became {:?}", runner.exit);
+    }
+
+    /// iOS ignores `exit()`, so frames run on: a success asked for later
+    /// does not undo the error.
+    #[test]
+    fn a_later_success_does_not_replace_an_error() {
+        let (mut runner, updates) = failing_app(3);
+        let frames: Vec<Frame> = (0..3).map(|_| runner.frame(false)).collect();
+        // The premise: the third frame really did ask to quit (with success
+        // -- the error's message is gone from both buffers by then), so the
+        // runner was offered a success to record.
+        assert_eq!(frames, [Frame::Exit, Frame::Ran, Frame::Exit]);
+        assert_eq!(updates.load(Ordering::SeqCst), 3);
+        assert!(runner.exit.is_error(), "the exit became {:?}", runner.exit);
+    }
 }

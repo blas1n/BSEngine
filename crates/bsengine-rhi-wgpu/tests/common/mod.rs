@@ -473,8 +473,10 @@ impl Pixels {
     /// only its worst pixel.
     pub fn differing_pixels(&self, other: &Pixels) -> usize {
         self.data
-            .chunks_exact(4)
-            .zip(other.data.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(other.data.as_chunks::<4>().0)
             .filter(|(a, b)| a[..3] != b[..3])
             .count()
     }
@@ -482,8 +484,10 @@ impl Pixels {
     /// The largest single-channel difference against another frame.
     pub fn max_channel_diff(&self, other: &Pixels) -> u8 {
         self.data
-            .chunks_exact(4)
-            .zip(other.data.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(other.data.as_chunks::<4>().0)
             .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
             .max()
             .unwrap_or(0)
@@ -492,7 +496,7 @@ impl Pixels {
     /// Whether every pixel is this colour, within `tolerance` per channel.
     /// Alpha is ignored.
     pub fn is_uniformly(&self, rgb: [u8; 3], tolerance: u8) -> bool {
-        self.data.chunks_exact(4).all(|p| {
+        self.data.as_chunks::<4>().0.iter().all(|p| {
             p[0].abs_diff(rgb[0]) <= tolerance
                 && p[1].abs_diff(rgb[1]) <= tolerance
                 && p[2].abs_diff(rgb[2]) <= tolerance

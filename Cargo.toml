@@ -144,7 +144,6 @@ file-id           = "0.2"
 blake3            = "1.8.5"
 uuid              = { version = "1.23", features = ["v4", "serde"] }
 bsengine-gltf     = { path = "crates/bsengine-gltf" }
-bsengine-runtime  = { path = "crates/bsengine-runtime" }
 bsengine-editor   = { path = "crates/bsengine-editor" }
 bsengine-physics  = { path = "crates/bsengine-physics" }
 bsengine-audio    = { path = "crates/bsengine-audio" }

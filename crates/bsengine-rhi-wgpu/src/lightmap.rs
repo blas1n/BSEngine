@@ -326,9 +326,9 @@ impl LightmapAtlas {
         // Layers not drawn into this frame no longer hold what the table
         // says, in the sense that the next frame may assign them something
         // else: forget them so a texture coming back is redrawn.
-        for layer in 0..2 * MAX_LIGHTMAPS {
+        for (layer, slot) in self.resident.iter_mut().enumerate() {
             if !wanted.iter().any(|&(l, _)| l == layer) {
-                self.resident[layer] = None;
+                *slot = None;
             }
         }
         if let Some(encoder) = encoder {

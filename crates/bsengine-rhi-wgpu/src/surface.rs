@@ -4854,7 +4854,9 @@ impl WgpuSurface {
                     let scale = levels.white;
                     return Ok(self
                         .read_pixels_hdr()?
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .flat_map(|p| {
                             let enc = |v: f32| {
                                 let c = (v / scale).clamp(0.0, 1.0);
@@ -4918,7 +4920,9 @@ impl WgpuSurface {
                 *height,
                 8,
             )
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|h| f16_to_f32(u16::from_le_bytes([h[0], h[1]])))
             .collect()),
             _ => Err("read_pixels_hdr needs an offscreen HDR-output renderer".to_string()),
@@ -4944,7 +4948,9 @@ impl WgpuSurface {
                 *height,
                 4,
             )
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|t| {
                 // Red in the low ten bits, then green, blue and alpha.
                 let v = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
@@ -4978,7 +4984,9 @@ impl WgpuSurface {
         );
         let half = |lo: u8, hi: u8| f16_to_f32(u16::from_le_bytes([lo, hi]));
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|t| [half(t[0], t[1]), half(t[2], t[3])])
             .collect()
     }
@@ -4994,12 +5002,16 @@ impl WgpuSurface {
         let (w, h) = (gb.width(), gb.height());
         let half = |t: &[u8], i: usize| f16_to_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]]));
         let gb: Vec<[f32; 2]> = crate::output::read_texels(&self.device, &self.queue, gb, w, h, 4)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|t| [half(t, 0), half(t, 1)])
             .collect();
         let rgba: Vec<[f32; 4]> =
             crate::output::read_texels(&self.device, &self.queue, indirect, w, h, 8)
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|t| [half(t, 0), half(t, 1), half(t, 2), half(t, 3)])
                 .collect();
         let reflectance = rgba

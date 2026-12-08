@@ -214,7 +214,9 @@ impl VideoDecoder for MediaFoundationDecoder {
                 let channels = self.info.audio.map_or(1, |a| a.channels);
                 let rate = self.info.audio.map_or(1, |a| a.sample_rate);
                 let samples: Vec<f32> = bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect();
                 let frames = samples.len() / usize::from(channels.max(1));

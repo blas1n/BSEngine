@@ -61,7 +61,9 @@ fn a_second_renderer_compiles_nothing_and_draws_the_same_frame() {
     );
     let mut colours: Vec<[u8; 4]> = a
         .data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| [p[0], p[1], p[2], p[3]])
         .collect();
     colours.sort_unstable();

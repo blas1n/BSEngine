@@ -937,7 +937,7 @@ pub fn world_triangles(
     out: &mut Vec<BakeTriangle>,
 ) {
     let normal_matrix = Mat3::from_mat4(model).inverse().transpose();
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let v = |k: usize| &vertices[tri[k] as usize];
         out.push(BakeTriangle {
             positions: [0, 1, 2].map(|k| model.transform_point3(Vec3::from(v(k).position))),

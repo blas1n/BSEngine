@@ -1115,7 +1115,9 @@ mod tests {
         let raw =
             crate::output::read_pixels(&device, &queue, &texture, BRDF_LUT_SIZE, BRDF_LUT_SIZE);
         assert_eq!(raw.len(), (BRDF_LUT_SIZE * BRDF_LUT_SIZE * 4) as usize);
-        raw.chunks_exact(4)
+        raw.as_chunks::<4>()
+            .0
+            .iter()
             .map(|t| {
                 (
                     f16_to_f32(u16::from_le_bytes([t[0], t[1]])),
@@ -1323,7 +1325,10 @@ mod tests {
         for row in 0..height {
             let start = (row * padded_bytes_per_row) as usize;
             let end = start + unpadded_bytes_per_row as usize;
-            for t in mapped[start..end].chunks_exact(BYTES_PER_TEXEL as usize) {
+            for t in mapped[start..end]
+                .as_chunks::<{ BYTES_PER_TEXEL as usize }>()
+                .0
+            {
                 texels.push([
                     f16_to_f32(u16::from_le_bytes([t[0], t[1]])),
                     f16_to_f32(u16::from_le_bytes([t[2], t[3]])),

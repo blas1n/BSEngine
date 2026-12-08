@@ -409,7 +409,7 @@ pub(crate) fn rasterise_owners(
 ) -> Option<Vec<u32>> {
     let n = size as usize;
     let mut owner = vec![u32::MAX; n * n];
-    for (t, tri) in indices.chunks_exact(3).enumerate() {
+    for (t, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
         let p: Vec<Vec2> = tri
             .iter()
             .map(|&i| Vec2::from(vertices[i as usize].uv2) * size as f32)
@@ -598,10 +598,9 @@ mod tests {
             let mut count = 0;
             for y in 0..n {
                 for x in 0..n - 1 {
-                    for (a, b) in [(owner[y * n + x], owner[y * n + x + 1])] {
-                        if a != u32::MAX && b != u32::MAX && a / 2 != b / 2 {
-                            count += 1;
-                        }
+                    let (a, b) = (owner[y * n + x], owner[y * n + x + 1]);
+                    if a != u32::MAX && b != u32::MAX && a / 2 != b / 2 {
+                        count += 1;
                     }
                 }
             }

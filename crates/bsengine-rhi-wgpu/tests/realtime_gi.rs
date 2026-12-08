@@ -1757,9 +1757,8 @@ fn a_probe_behind_a_wall_is_moved_in_front_of_it() {
     let input = s.input(volume, 0.5, (256 + 32) * 9);
     s.run(&input, 24);
     let grid = s.scene.surface.read_probe_grid_for_testing();
-    for i in 0..27 {
+    for (i, o) in grid.offsets[..27].iter().enumerate() {
         let z = i / 9;
-        let o = grid.offsets[i];
         if z == 0 {
             // Along the fixed ray nearest the wall's normal, so not exactly
             // straight: in front of the wall, and inside the box relocation
@@ -1784,8 +1783,7 @@ fn a_probe_behind_a_wall_is_moved_in_front_of_it() {
     let input = s.input(volume, 0.5, 1 << 20);
     s.run(&input, 8);
     let grid = s.scene.surface.read_probe_grid_for_testing();
-    for i in 0..27 {
-        let o = grid.offsets[i];
+    for (i, o) in grid.offsets[..27].iter().enumerate() {
         assert!(
             o[0].abs() < 1e-4 && o[1].abs() < 1e-4 && o[2].abs() < 1e-4,
             "probe {i}, with the wall gone, should be back on its lattice point: {o:?}"
@@ -1825,8 +1823,7 @@ fn a_probe_too_deep_inside_stays_where_it_is() {
     let input = s.input(volume, 0.5, 1 << 20);
     s.run(&input, 8);
     let grid = s.scene.surface.read_probe_grid_for_testing();
-    for i in 0..9 {
-        let o = grid.offsets[i];
+    for (i, o) in grid.offsets[..9].iter().enumerate() {
         assert!(
             o[0] == 0.0 && o[1] == 0.0 && o[2] == 0.0,
             "probe {i}, 0.5 deep, should not have moved: {o:?}"
@@ -1851,8 +1848,7 @@ fn a_probe_too_near_a_surface_moves_away_from_it() {
     let input = s.input(volume, 0.5, 1 << 20);
     s.run(&input, 8);
     let grid = s.scene.surface.read_probe_grid_for_testing();
-    for i in 0..9 {
-        let o = grid.offsets[i];
+    for (i, o) in grid.offsets[..9].iter().enumerate() {
         assert!(
             o[2] >= 0.1,
             "probe {i}, 0.05 off the wall, should have moved away from it: {o:?}"
@@ -2049,12 +2045,12 @@ fn adaptive_probes_in_a_furnace_follow_the_geometric_series() {
         layout.probes.len()
     );
     let want = e * (1.0 - rho.powi(12)) / (1.0 - rho);
-    for probe in 0..layout.probes.len() {
+    for (probe, p) in layout.probes.iter().enumerate() {
         let got = s.irradiance(probe, Vec3::Y).x;
         assert!(
             (got - want).abs() < want * 0.02,
             "probe {probe} at {}: {got} vs {want}",
-            layout.probes[probe].position
+            p.position
         );
     }
 }
@@ -2712,7 +2708,7 @@ fn a_skinned_renderer_is_traced_as_it_is_posed() {
     // Wound clockwise from above, against its normals: the refit's shading
     // normal has to be turned to them, as the tree built on the CPU turns
     // it, or the probes would meet the floor's back.
-    for t in indices.chunks_exact_mut(3) {
+    for t in indices.as_chunks_mut::<3>().0 {
         t.swap(1, 2);
     }
     let vertices: Vec<Vertex> = points

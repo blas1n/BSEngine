@@ -63,7 +63,7 @@ pub struct Link {
 pub fn links_from_indices(positions: &[Vec3], indices: &[u32]) -> Vec<Link> {
     let mut seen = std::collections::HashSet::new();
     let mut links = Vec::new();
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         for (x, y) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
             let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
             if lo == hi || !seen.insert((lo, hi)) {
@@ -198,7 +198,7 @@ pub fn recompute_normals(vertices: &mut [Vertex], indices: &[u32]) {
     for vertex in vertices.iter_mut() {
         vertex.normal = [0.0, 0.0, 0.0];
     }
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         let [a, b, c] = [
             triangle[0] as usize,
             triangle[1] as usize,

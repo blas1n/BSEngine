@@ -303,11 +303,20 @@ jobs:
           xcrun simctl bootstatus "$udid" -b
           xcrun simctl install "$udid" "$app"
           log="$out/run.log"
-          xcrun simctl launch --console-pty "$udid" "$id" --frames 3000 > "$log" 2>&1 &
+          # The app must still be running when this script sends it away, and
+          # everything here goes through `simctl`, whose calls stall for minutes
+          # at a time. 3000 frames (the Simulator draws ~21 a second: ~2.5 min)
+          # lost that race twice running on 2026-12-07 -- 3.5 and 4 minutes from
+          # "ready" to the background, the app already gone (`process before:
+          # none`); the run that passed took 110 s. 10000 is ~8 min: past the
+          # worst seen with room. The job is not the slowest (Windows is), so
+          # the minutes it adds do not lengthen CI.
+          budget=10000
+          xcrun simctl launch --console-pty "$udid" "$id" --frames "$budget" > "$log" 2>&1 &
           pid=$!
           # Killing `simctl` alone leaves the app running (the first run went
           # on 30 minutes past it): terminate the app too.
-          ( sleep 900; xcrun simctl terminate "$udid" "$id"; kill "$pid" ) > /dev/null 2>&1 &
+          ( sleep 1500; xcrun simctl terminate "$udid" "$id"; kill "$pid" ) > /dev/null 2>&1 &
           watchdog=$!
           # The app's own log file, `Documents/<name>/logs/game.log`, is what
           # shows how far it has got: simctl hands the console on late (the
@@ -328,9 +337,13 @@ jobs:
           # spends most of a debug build's start-up (~16 s) compiling
           # pipelines with the main thread blocked. Sent away then, the app
           # saw neither leaving nor coming back.
+          # The log's path is looked up until found, then kept: each lookup is a
+          # `simctl` call, and one of them stalled 3.3 minutes while the app
+          # it was waiting for ran on (2026-12-07).
           ready=""
+          f=""
           for _ in $(seq 150); do
-            f=$(game_log)
+            [ -n "$f" ] || f=$(game_log)
             echo "$(date -u +%T) app log: ${f:-not yet} ($( [ -n "$f" ] && wc -l < "$f" || echo 0) lines)"
             if [ -n "$f" ] && grep -q "texture registry ready" "$f"; then ready=$f; break; fi
             kill -0 "$pid" 2>/dev/null || break
@@ -366,8 +379,14 @@ jobs:
           # default log filter leaves that module out (bsengine-core logging.rs).
           if grep -q "processing non" "$log"; then fail "winit's once-a-frame AboutToWait warning is back"; fi
           [ -n "$ready" ] || fail "the app's log never said the renderer was ready"
-          [ -n "${before:-}" ] && [ "${before:-}" = "${back##*: }" ] ||
+          # No process before going away means the app had already run out its
+          # frames: this script was too slow, not the app wrong -- said so, so
+          # the next one to see it does not go looking in the engine.
+          if [ -n "$ready" ] && [ -z "${before:-}" ]; then
+            fail "the app had ended before it was sent away: simctl took too long, and --frames $budget ran out (raise the budget)"
+          elif [ "${before:-}" != "${back##*: }" ]; then
             fail "coming back did not bring the same process forward"
+          fi
           # A portrait iPhone has its status bar or Dynamic Island over the
           # top and its home indicator under the bottom.
           insets=$(grep -o "safe area: insets left [0-9.]*, top [0-9.]*, right [0-9.]*, bottom [0-9.]*" "$log" | head -1) || true
@@ -383,8 +402,8 @@ jobs:
           echo "result: ${line:-none}"
           frames=$(echo "$line" | sed -n 's/^frames=\([0-9]*\).*/\1/p')
           drawn=$(echo "$line" | sed -n 's/.*draw_calls=\([0-9]*\).*/\1/p')
-          [ "${frames:-0}" -eq 3000 ] && [ "${drawn:-0}" -gt 0 ] ||
-            fail "expected frames=3000 and draw_calls > 0"
+          [ "${frames:-0}" -eq "$budget" ] && [ "${drawn:-0}" -gt 0 ] ||
+            fail "expected frames=$budget and draw_calls > 0"
           [ "$failed" -eq 0 ]
 
       - name: Keep the iOS Simulator run's screenshot and log

@@ -19,6 +19,9 @@
 
 /// The spin's iteration count, in millions. 8000 is about 74 s on WARP on a
 /// desktop CPU: past the 60 s limit with room to spare, short enough to run.
+/// Windows only, as the test is: elsewhere it was an unused constant, and the
+/// macOS and Linux clippy runs warned.
+#[cfg(windows)]
 const SPIN_MILLIONS: u32 = 8000;
 
 #[cfg(windows)]

@@ -11,6 +11,18 @@
 // same reason.
 #![allow(clippy::type_complexity)]
 #![warn(missing_docs)]
+
+// A desktop build with the `quickjs` feature still depends on deno_core: the
+// dependency is chosen by target (`Cargo.toml`), and a target table cannot
+// see a feature. Nothing uses it then, and Cargo's `unused_dependencies`
+// warned on CI's "Clippy (QuickJS)" step. Said here rather than allowed for
+// the whole package, so a dependency that really is unused still shows.
+#[cfg(all(
+    bsengine_quickjs,
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+use deno_core as _;
+
 // bsengine-scripting
 /// Deno ops exposing ECS state and mutations to JS scripts as `Bsengine.*` calls.
 pub mod dts;

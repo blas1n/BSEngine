@@ -116,7 +116,7 @@ pub fn generate(vertices: &mut [Vertex], indices: &[u32]) {
 /// first -- this orthogonalises against whatever `normal` holds.
 pub fn accumulate(vertices: &mut [Vertex], indices: &[u32]) {
     let mut sums = vec![(Vec3::ZERO, Vec3::ZERO); vertices.len()];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() {
             continue;

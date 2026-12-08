@@ -584,7 +584,11 @@ fn encode_bc7(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         }
         std::borrow::Cow::Owned(out)
     };
-    let opaque = padded.chunks_exact(4).all(|texel| texel[3] == 255);
+    let opaque = padded
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|texel| texel[3] == 255);
     let settings = if opaque {
         block_compression::BC7Settings::opaque_basic()
     } else {
@@ -2963,8 +2967,10 @@ mod tests {
             .collect();
         let decoded = decode_bc7(16, 16, &encode_level(bc7, 16, 16, &gradient).unwrap());
         let alpha_error = decoded
-            .chunks_exact(4)
-            .zip(gradient.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(gradient.as_chunks::<4>().0)
             .map(|(d, s)| d[3].abs_diff(s[3]))
             .max()
             .unwrap();
@@ -2974,10 +2980,14 @@ mod tests {
         );
 
         let mut opaque = mixed_hues(16, 16);
-        opaque.chunks_exact_mut(4).for_each(|t| t[3] = 255);
+        opaque
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|t| t[3] = 255);
         let decoded = decode_bc7(16, 16, &encode_level(bc7, 16, 16, &opaque).unwrap());
         assert!(
-            decoded.chunks_exact(4).all(|t| t[3] == 255),
+            decoded.as_chunks::<4>().0.iter().all(|t| t[3] == 255),
             "an opaque image decodes fully opaque"
         );
     }

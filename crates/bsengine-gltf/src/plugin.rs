@@ -344,7 +344,7 @@ fn data_image_pixels(
             occlusion: Some(occ),
         } => {
             let (w, h, mut rgba) = whole(occ)?;
-            for texel in rgba.chunks_exact_mut(4) {
+            for texel in rgba.as_chunks_mut::<4>().0 {
                 texel[1] = 255;
                 texel[2] = 255;
             }

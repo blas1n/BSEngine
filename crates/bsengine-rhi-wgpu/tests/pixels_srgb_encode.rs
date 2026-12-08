@@ -53,7 +53,9 @@ fn an_rgba8unorm_target_shows_the_frame_an_srgb_target_does() {
     // unencoded is ~23, and the cube spans more than that.
     let distinct: std::collections::HashSet<[u8; 4]> = expected
         .data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| [p[0], p[1], p[2], p[3]])
         .collect();
     assert!(

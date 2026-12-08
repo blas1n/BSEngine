@@ -90,7 +90,7 @@ pub(super) fn apply_inspector_cmds(
     let Some(mut inspector) = inspector else {
         return;
     };
-    let cmds: Vec<InspectorCmd> = inspector.cmd_queue.drain(..).collect();
+    let cmds: Vec<InspectorCmd> = std::mem::take(&mut inspector.cmd_queue);
     if cmds.is_empty() {
         return;
     }

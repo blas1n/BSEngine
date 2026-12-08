@@ -958,8 +958,10 @@ fn without_cube_arrays_a_mirror_ball_reflects_what_the_cube_array_does() {
     );
     let differing = with
         .data
-        .chunks_exact(4)
-        .zip(without.data.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(without.data.as_chunks::<4>().0)
         .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 24))
         .count();
     assert!(

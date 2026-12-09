@@ -3479,6 +3479,11 @@ pub struct TerrainDrawCall {
     /// as glTF packs them); `None` gives a layer the terrain's own roughness
     /// and metallic, and no occlusion.
     pub orms: [Option<u64>; 4],
+    /// The baked lightmap the chunk is lit from, if its terrain has one:
+    /// the whole terrain's rectangle, which the chunk's `uv2` (its place on
+    /// the terrain) reads its own part of. `None` lights it as before --
+    /// probes, IBL and every light, baked or not.
+    pub lightmap: Option<crate::lightmap::LightmapParams>,
 }
 
 impl TerrainDrawCall {
@@ -3491,6 +3496,7 @@ impl TerrainDrawCall {
             weight,
             normals: [None; 4],
             orms: [None; 4],
+            lightmap: None,
         }
     }
 
@@ -3503,6 +3509,12 @@ impl TerrainDrawCall {
     /// The same chunk with these layer ORM maps.
     pub fn with_orms(mut self, orms: [Option<u64>; 4]) -> Self {
         self.orms = orms;
+        self
+    }
+
+    /// The same chunk lit from this lightmap, or from none.
+    pub fn with_lightmap(mut self, lightmap: Option<crate::lightmap::LightmapParams>) -> Self {
+        self.lightmap = lightmap;
         self
     }
 }
@@ -8994,15 +9006,27 @@ impl WgpuSurface {
         // Each draw's lightmap layer, drawn into the array first: the layer is
         // written into the model entry below. A draw whose lightmap texture is
         // not on the GPU yet gets -1, i.e. shades without one.
-        let lightmap_layers = self.lightmaps.update(
+        //
+        // The terrain chunks' after the meshes', in the same call: `update`
+        // hands layers out afresh on every call, so a second call for the
+        // terrain would give its atlas layer 0 -- the one the meshes' first
+        // atlas had just been given -- and redraw the array under them.
+        // `terrain_lightmap_layers` is the terrain's part of the answer.
+        let mut lightmap_layers = self.lightmaps.update(
             &self.device,
             &self.queue,
             tex_registry,
             &draw_calls[..staged_count]
                 .iter()
                 .map(|(_, _, _, mat, _)| mat.lightmap.map(|l| (l.texture_id, l.direction_id)))
+                .chain(
+                    terrain_draw_calls
+                        .iter()
+                        .map(|c| c.lightmap.map(|l| (l.texture_id, l.direction_id))),
+                )
                 .collect::<Vec<_>>(),
         );
+        let terrain_lightmap_layers = lightmap_layers.split_off(staged_count);
         // Each draw's material textures as one group 3 (`material_textures`),
         // built before any pass binds one: the passes borrow `self` shared.
         self.material_textures.begin_frame();
@@ -9225,15 +9249,18 @@ impl WgpuSurface {
                 _pad2: 0.0,
                 base_color: [1.0, 1.0, 1.0],
                 opacity: 1.0,
-                // Terrain has no lightmap: `shade` reads a negative layer as
-                // none, so it lights the terrain by every light, baked or not.
-                lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
-                lightmap_layer: -1.0,
+                // A terrain's lightmap, as a mesh's: its rectangle, and the
+                // layer it was drawn into above. Without one the layer is -1,
+                // which `shade` reads as none -- every light, baked or not.
+                lightmap_scale_offset: terrain_draw_calls[i]
+                    .lightmap
+                    .map_or([1.0, 1.0, 0.0, 0.0], |l| l.scale_offset),
+                lightmap_layer: terrain_lightmap_layers[i].0,
                 // Nor a material normal map: its layers' maps are laid on by
                 // world axes in its own `surface`, which reads none of these.
                 normal_scale: 0.0,
                 occlusion_strength: 0.0,
-                lightmap_directional: 0.0,
+                lightmap_directional: f32::from(u8::from(terrain_lightmap_layers[i].1)),
             };
             self.queue.write_buffer(
                 &self.model_buffer,

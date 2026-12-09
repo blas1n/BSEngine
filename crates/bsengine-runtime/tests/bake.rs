@@ -634,6 +634,66 @@ fn a_terrain_shades_the_lightmaps_and_the_baked_probes_over_it() {
     );
 }
 
+/// A static terrain is baked: one lightmap entry under the `Terrain`'s name,
+/// the rectangle all its chunks share, each chunk's `uv2` its place on the
+/// whole terrain. A crate floating over the right-hand chunk shades the
+/// baked sun's light where its shadow falls on that chunk -- found at the
+/// terrain-wide `uv2` of the ground under it, so a chunk that baked into
+/// its own `[0,1]²` (or the left chunk's place) would read lit there --
+/// while open ground on both chunks reads lit, so both were baked.
+#[test]
+fn a_static_terrain_is_baked_into_one_rectangle_its_chunks_share() {
+    // Two chunks of 4 x 4 texels, 10 units each: the terrain spans x -10..10
+    // and z -5..5, so `uv2` is ((x + 10) / 20, (z + 5) / 10).
+    let probe = Probe::with_scene(
+        "Baked",
+        &format!(
+            r#"EntityDescriptor(name: "Ground", transform: Some((position: (-10.0, 0.0, -5.0))), components: [("bsengine_scene::types::Terrain", "(heightmap_path: \"assets/terrain/flat.png\", chunk_count: (2, 1), chunk_size: 10.0, height_scale: 1.0, layer0_texture_path: \"assets/terrain/grey.png\", layer1_texture_path: \"assets/terrain/grey.png\", layer2_texture_path: \"assets/terrain/grey.png\", layer3_texture_path: \"assets/terrain/grey.png\", splatmap_path: None)"), ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)")]),
+    EntityDescriptor(name: "Crate", primitive: Some(Cube), transform: Some((position: (5.0, 1.5, 0.0))), {STATIC}),"#
+        ),
+    );
+    probe.solid_png("assets/terrain/grey.png", [180, 180, 180]);
+    image::ImageBuffer::<image::Luma<u16>, _>::from_pixel(8, 4, image::Luma([0u16]))
+        .save(probe.0.join("assets/terrain/flat.png"))
+        .unwrap();
+    // Both backends: CI's Ubuntu bakes on the CPU, and the GPU's reading of
+    // the same texel has differed from it before.
+    for backend in ["cpu", "gpu"] {
+        let (out, report) = probe.bake_on(backend);
+        assert!(
+            out.status.success(),
+            "--backend {backend}: {report}
+{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let data = probe.data();
+        let mut names: Vec<&str> = data.entries.iter().map(|e| e.entity.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["Crate", "Ground"],
+            "{backend}: the terrain has its own entry"
+        );
+
+        let ground =
+            |x: f32, z: f32| probe.lightmap_at("Ground", (x + 10.0) / 20.0, (z + 5.0) / 10.0)[0];
+        // The sun comes down along (-0.3, -1, -0.2): the crate's centre, 1.5
+        // up, falls on the ground at (5 - 0.45, 0, -0.3).
+        let shadow = ground(4.55, -0.3);
+        let (open_right, open_left) = (ground(8.0, -3.0), ground(-5.0, 0.0));
+        assert!(
+            open_right > 0.3 && open_left > 0.3,
+            "{backend}: premise: the open ground of both chunks has the baked sun:              {open_right}, {open_left}"
+        );
+        // The sun's share of the open ground is `cos / PI`, about 0.3 (the
+        // overcast sky is the rest): in the shadow most of it is gone.
+        assert!(
+            open_right - shadow > 0.2,
+            "{backend}: the crate's shadow is on the right-hand chunk where it falls:              {shadow} vs {open_right}"
+        );
+    }
+}
+
 /// A static entity's texture reaches the bake: a board over a red-textured
 /// floor stores red, where a white floor would give as much green. (The
 /// floor's mesh is there on the first frame and its texture a frame later,

@@ -9,8 +9,10 @@
 //!
 //! What goes in, each converted the way the render plugin converts it for the
 //! GPU (`bsengine-render`'s `point_light_entry` and friends): every
-//! [`LightmapStatic`] entity's mesh and material, every terrain chunk (traced
-//! for its shadow and its bounce, given no lightmap: probes light a terrain),
+//! [`LightmapStatic`] entity's mesh and material, every terrain chunk -- baked
+//! into one atlas rectangle under the `Terrain`'s name when the terrain is
+//! itself `LightmapStatic`, else only traced for its shadow and its bounce
+//! (probes light it) --
 //! every light whose
 //! [`LightBakeMode`] is not `Realtime` (the first directional light only, as
 //! the renderer shades only the first), and the sky -- the skybox panorama if
@@ -335,12 +337,15 @@ fn not_ready(world: &mut World) -> Vec<String> {
 
 /// Static entities with no CPU mesh yet, by name. (A skinned mesh counts as
 /// arrived: it has no copy to wait for, and `gather` refuses it by name.)
+///
+/// A static `Terrain` is not one of them: it has no mesh of its own, and
+/// `not_ready` waits for its chunks instead.
 fn missing_meshes(world: &mut World) -> Vec<String> {
-    let mut q = world.query::<(
+    let mut q = world.query_filtered::<(
         &LightmapStatic,
         Option<&bsengine_scene::Name>,
         Option<&bsengine_render::MeshRenderer>,
-    )>();
+    ), bevy_ecs::query::Without<bsengine_scene::types::Terrain>>();
     let wanted: Vec<(String, Option<u64>)> = q
         .iter(world)
         .map(|(_, name, mesh)| {
@@ -369,19 +374,65 @@ struct Gathered {
     names: Vec<String>,
 }
 
+/// What one baked renderer is made of: a static entity's mesh, or a static
+/// terrain's chunks, which share its one rectangle.
+enum Source {
+    Mesh(bsengine_render::gi_scene::StaticRow),
+    Terrain {
+        chunks: Vec<bsengine_render::gi_scene::StaticRow>,
+        resolution_scale: f32,
+    },
+}
+
 fn gather(world: &mut World) -> Result<Gathered, String> {
-    let mut rows: Vec<(String, bsengine_render::gi_scene::StaticRow)> = Vec::new();
-    for row in bsengine_render::gi_scene::static_rows(world) {
-        let name = world
-            .get::<bsengine_scene::Name>(row.entity)
+    let name_of = |world: &World, entity: bevy_ecs::entity::Entity| {
+        world
+            .get::<bsengine_scene::Name>(entity)
             .map(|n| n.0.clone())
             .ok_or_else(|| {
-                format!(
-                    "a LightmapStatic entity ({:?}) has no name to record it by",
-                    row.entity
-                )
-            })?;
-        rows.push((name, row));
+                format!("a LightmapStatic entity ({entity:?}) has no name to record it by")
+            })
+    };
+    let mut rows: Vec<(String, Source)> = Vec::new();
+    for row in bsengine_render::gi_scene::static_rows(world) {
+        rows.push((name_of(world, row.entity)?, Source::Mesh(row)));
+    }
+
+    // The terrain. A chunk of a `LightmapStatic` terrain is baked, all of a
+    // terrain's chunks into the one renderer the `Terrain` entity's name
+    // records -- Unity's one lightmap rectangle per terrain -- since the
+    // chunks are spawned unnamed and rebuilt by the brush, and their `uv2`
+    // is already each one's place on the whole terrain. Any other chunk is
+    // traced, not baked (`NO_LIGHTMAP`): it blocks and bounces the light,
+    // and probes light it, as before. In entity order, which the chunks are
+    // spawned in -- row by row of the heightmap -- so the bake's bytes do
+    // not move between runs.
+    let mut traced_terrain = Vec::new();
+    let mut baked_terrain: Vec<(bevy_ecs::entity::Entity, Vec<_>)> = Vec::new();
+    for row in bsengine_render::gi_scene::terrain_rows(world) {
+        let owner = world
+            .get::<bsengine_app::terrain::TerrainChunkOf>(row.entity)
+            .map(|o| o.0)
+            .filter(|&t| world.get::<LightmapStatic>(t).is_some());
+        match owner {
+            Some(t) => match baked_terrain.iter_mut().find(|(e, _)| *e == t) {
+                Some((_, chunks)) => chunks.push(row),
+                None => baked_terrain.push((t, vec![row])),
+            },
+            None => traced_terrain.push(row),
+        }
+    }
+    for (terrain, chunks) in baked_terrain {
+        let resolution_scale = world
+            .get::<LightmapStatic>(terrain)
+            .map_or(1.0, |s| s.resolution_scale);
+        rows.push((
+            name_of(world, terrain)?,
+            Source::Terrain {
+                chunks,
+                resolution_scale,
+            },
+        ));
     }
     // Entity order is the world's; sort by name so the bake (and its files)
     // do not depend on spawn order.
@@ -410,42 +461,60 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
         renderers: Vec::new(),
         names: Vec::new(),
     };
-    for (name, row) in rows {
-        let mesh_id = row.mesh_id;
-        if registry.is_skinned(mesh_id) {
-            return Err(format!(
-                "'{name}' is skinned; a lightmap is for static geometry (its uv2 is empty)"
-            ));
-        }
-        let (vertices, indices) = registry
-            .cpu_mesh(mesh_id)
-            .ok_or_else(|| format!("'{name}' has no mesh copy to bake"))?;
-        if vertices.iter().all(|v| v.uv2 == [0.0, 0.0]) {
-            return Err(format!(
-                "'{name}' has no lightmap UVs (uv2 is zero everywhere)"
-            ));
-        }
+    for (name, source) in rows {
         let renderer = out.renderers.len() as u32;
-        bsengine_render::gi_scene::world_triangles(
-            vertices,
-            indices,
-            &row,
-            renderer,
-            &mut out.triangles,
-        );
-        out.renderers.push(RendererInfo {
-            resolution_scale: row.resolution_scale,
-        });
+        let resolution_scale = match source {
+            Source::Mesh(row) => {
+                let mesh_id = row.mesh_id;
+                if registry.is_skinned(mesh_id) {
+                    return Err(format!(
+                        "'{name}' is skinned; a lightmap is for static geometry (its uv2 is empty)"
+                    ));
+                }
+                let (vertices, indices) = registry
+                    .cpu_mesh(mesh_id)
+                    .ok_or_else(|| format!("'{name}' has no mesh copy to bake"))?;
+                if vertices.iter().all(|v| v.uv2 == [0.0, 0.0]) {
+                    return Err(format!(
+                        "'{name}' has no lightmap UVs (uv2 is zero everywhere)"
+                    ));
+                }
+                bsengine_render::gi_scene::world_triangles(
+                    vertices,
+                    indices,
+                    &row,
+                    renderer,
+                    &mut out.triangles,
+                );
+                row.resolution_scale
+            }
+            Source::Terrain {
+                chunks,
+                resolution_scale,
+            } => {
+                // LOD 0: `MeshRenderer::mesh_id` is always the full-detail
+                // chunk (`LodLevels` holds the others), so the bake is of
+                // the terrain at its best whichever LOD the camera chose.
+                for row in &chunks {
+                    let (vertices, indices) = registry
+                        .cpu_mesh(row.mesh_id)
+                        .ok_or_else(|| format!("a chunk of '{name}' has no mesh copy to bake"))?;
+                    bsengine_render::gi_scene::world_triangles(
+                        vertices,
+                        indices,
+                        row,
+                        renderer,
+                        &mut out.triangles,
+                    );
+                }
+                resolution_scale
+            }
+        };
+        out.renderers.push(RendererInfo { resolution_scale });
         out.names.push(name);
     }
 
-    // The terrain: traced, not baked (`NO_LIGHTMAP`). Its own uv2 is never
-    // read, so a chunk needs none. In entity order, which the chunks are
-    // spawned in -- row by row of the heightmap -- so the bake's bytes do
-    // not move between runs.
-    let terrain = bsengine_render::gi_scene::terrain_rows(world);
-    let registry = world.resource::<GpuMeshRegistry>();
-    for row in terrain {
+    for row in traced_terrain {
         let (vertices, indices) = registry
             .cpu_mesh(row.mesh_id)
             .ok_or("a terrain chunk has no mesh copy to trace")?;

@@ -12,8 +12,8 @@ use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::ReflectComponent;
 use bevy_reflect::Reflect;
 use bsengine_asset::{AssetServer, Assets, HeightmapAsset, Polled, TextureAsset};
-use bsengine_core::Transform;
-use bsengine_ecs::{Commands, Component, Entity, Query, Res, ResMut, Without};
+use bsengine_core::{Lightmap, Transform};
+use bsengine_ecs::{Commands, Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, Without};
 use bsengine_physics::{Collider, ColliderShape, PhysicsInput, RigidBody};
 use bsengine_render::components::{LodLevels, Occluder, TerrainSplat};
 use bsengine_render::texture_cache::TextureCache;
@@ -132,7 +132,55 @@ impl Plugin for TerrainPlugin {
             // built without the renderer, and `init_resource` leaves an
             // existing one alone.
             .init_resource::<TextureCache>()
-            .add_systems(Update, generate_terrain_chunks);
+            .add_systems(
+                Update,
+                (
+                    generate_terrain_chunks,
+                    // Before the paths are resolved, so a chunk's atlas is
+                    // asked for on the frame it gets one.
+                    sync_terrain_lightmaps
+                        .after(generate_terrain_chunks)
+                        .before(bsengine_render::texture_cache::resolve_texture_paths),
+                ),
+            );
+    }
+}
+
+/// Gives every chunk its terrain's [`Lightmap`], and takes it away when the
+/// terrain loses it.
+///
+/// The bake writes a lightmapped terrain's atlas rectangle under the
+/// `Terrain` entity's name (`bsengine_scene::lightmaps`), since that is the
+/// entity a scene names: the chunks are spawned later, unnamed, once the
+/// heightmap has loaded, and again whenever the brush rebuilds them. So the
+/// `Lightmap` lands on the terrain -- at scene load, or when the editor's
+/// Bake applies a new one to a scene already open -- and the renderer,
+/// which draws chunks and cannot see `TerrainChunkOf` (this crate's),
+/// reads it from each chunk. One rectangle for all of them, Unity's one
+/// `lightmapScaleOffset` per terrain: each chunk's `uv2` is its place on the
+/// whole terrain (`terrain_chunking`), so the copies are identical.
+///
+/// Compared every frame rather than on change: a chunk spawned after its
+/// terrain got its lightmap is itself the change, and the comparison is a
+/// few dozen chunks' worth of string equality.
+fn sync_terrain_lightmaps(
+    mut commands: Commands,
+    terrains: Query<Option<&Lightmap>, bsengine_ecs::With<Terrain>>,
+    chunks: Query<(Entity, &TerrainChunkOf, Option<&Lightmap>)>,
+) {
+    for (chunk, of, have) in &chunks {
+        let want = terrains.get(of.0).ok().flatten();
+        if have == want {
+            continue;
+        }
+        match want {
+            Some(l) => {
+                commands.entity(chunk).insert(l.clone());
+            }
+            None => {
+                commands.entity(chunk).remove::<Lightmap>();
+            }
+        }
     }
 }
 
@@ -1239,6 +1287,83 @@ mod tests {
             backrefs.iter().all(|&e| e == terrain_entity),
             "every chunk's TerrainChunkOf must point at the Terrain entity it came from"
         );
+    }
+
+    /// A terrain's `Lightmap` reaches every chunk -- the renderer reads it
+    /// there -- whether it was on the terrain before the chunks were spawned
+    /// (a scene load: `.lightmaps` is applied before the heightmap has
+    /// loaded) or arrived after (the editor's Bake applying a new one to an
+    /// open scene); a change reaches them too, and so does its removal.
+    /// Only that terrain's chunks: a second terrain's stay without.
+    #[test]
+    fn a_terrains_lightmap_reaches_its_chunks_and_only_its_own() {
+        let mut app = test_app();
+        let terrain = |name: &str| Terrain {
+            heightmap_path: write_test_heightmap(name, 5, 5, &[10_000u16; 25]),
+            chunk_count: (2, 1),
+            chunk_size: 8.0,
+            height_scale: 5.0,
+            layer0_texture_path: write_test_texture(&format!("{name}-l0"), [50, 200, 50, 255]),
+            layer1_texture_path: write_test_texture(&format!("{name}-l1"), [120, 120, 120, 255]),
+            layer2_texture_path: write_test_texture(&format!("{name}-l2"), [110, 80, 40, 255]),
+            layer3_texture_path: write_test_texture(&format!("{name}-l3"), [240, 240, 250, 255]),
+            splatmap_path: None,
+            layer0_normal_path: None,
+            layer1_normal_path: None,
+            layer2_normal_path: None,
+            layer3_normal_path: None,
+            layer0_orm_path: None,
+            layer1_orm_path: None,
+            layer2_orm_path: None,
+            layer3_orm_path: None,
+        };
+        let baked = Lightmap {
+            texture_path: "assets/lightmaps/s/lightmap_0.png".into(),
+            direction_path: "assets/lightmaps/s/lightmap_0_dir.png".into(),
+            scale_offset: [0.5, 0.25, 0.125, 0.0625],
+        };
+        // Given before its chunks exist, as a scene load gives it.
+        let lit = app
+            .world_mut()
+            .spawn((terrain("lm-lit"), Transform::default(), baked.clone()))
+            .id();
+        let other = app
+            .world_mut()
+            .spawn((terrain("lm-other"), Transform::default()))
+            .id();
+        run_until_generated(&mut app, lit);
+        run_until_generated(&mut app, other);
+        app.update();
+
+        let chunks_of = |app: &mut bevy_app::App, terrain: Entity| -> Vec<Option<Lightmap>> {
+            let mut q = app
+                .world_mut()
+                .query::<(&TerrainChunkOf, Option<&Lightmap>)>();
+            q.iter(app.world())
+                .filter(|(of, _)| of.0 == terrain)
+                .map(|(_, l)| l.cloned())
+                .collect()
+        };
+        // The premise: each terrain has its two chunks to look at.
+        assert_eq!(chunks_of(&mut app, lit).len(), 2);
+        assert_eq!(chunks_of(&mut app, other).len(), 2);
+        assert_eq!(chunks_of(&mut app, lit), vec![Some(baked.clone()); 2]);
+        assert_eq!(chunks_of(&mut app, other), vec![None; 2]);
+
+        // Arrives after the chunks: a re-bake into another rectangle.
+        let rebaked = Lightmap {
+            scale_offset: [1.0, 1.0, 0.0, 0.0],
+            ..baked.clone()
+        };
+        app.world_mut().entity_mut(lit).insert(rebaked.clone());
+        app.world_mut().entity_mut(other).insert(baked.clone());
+        app.update();
+        assert_eq!(chunks_of(&mut app, lit), vec![Some(rebaked); 2]);
+        assert_eq!(chunks_of(&mut app, other), vec![Some(baked); 2]);
+
+        app.world_mut().entity_mut(lit).remove::<Lightmap>();
+        app.update();
+        assert_eq!(chunks_of(&mut app, lit), vec![None; 2]);
     }
 
     /// Mirrors `terrain_chunks_carry_a_terrain_splat_with_real_texture_ids`'s

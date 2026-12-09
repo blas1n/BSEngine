@@ -114,13 +114,16 @@ fn gpu_emitter_frame(
 }
 
 /// A terrain chunk as the renderer takes it: every texture its `TerrainSplat`
-/// names, each kind in its own slot. A function so a test can hold the
-/// mapping to that -- a map id left behind here draws its layer without the
-/// map, with nothing anywhere to say so.
+/// names, each kind in its own slot, and the baked lightmap its terrain
+/// gave it (`bsengine-app`'s `sync_terrain_lightmaps`), once that is on the
+/// GPU. A function so a test can hold the mapping to that -- a map id left
+/// behind here draws its layer without the map, with nothing anywhere to
+/// say so.
 fn terrain_draw_call(
     mesh_id: u64,
     model: glam::Mat4,
     splat: &TerrainSplat,
+    lightmap: Option<bsengine_rhi_wgpu::LightmapParams>,
 ) -> bsengine_rhi_wgpu::TerrainDrawCall {
     bsengine_rhi_wgpu::TerrainDrawCall::new(
         mesh_id,
@@ -130,6 +133,7 @@ fn terrain_draw_call(
     )
     .with_normals(splat.layer_normal_texture_ids)
     .with_orms(splat.layer_orm_texture_ids)
+    .with_lightmap(lightmap)
 }
 
 /// A point light as the renderer takes it: where it is, which way its
@@ -850,6 +854,7 @@ fn render_frame(
             &Transform,
             Option<&GlobalTransform>,
             &TerrainSplat,
+            Option<&bsengine_core::Lightmap>,
         )>,
         Query<(&Occluder, &Transform, Option<&GlobalTransform>)>,
     )>,
@@ -1409,9 +1414,12 @@ fn render_frame(
     let terrain_draw_calls: Vec<bsengine_rhi_wgpu::TerrainDrawCall> = render_queries
         .p6()
         .iter()
-        .map(|(mr, t, gt, splat)| {
+        .map(|(mr, t, gt, splat, lightmap)| {
             let model = gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix());
-            terrain_draw_call(mr.mesh_id, model, splat)
+            // As a mesh's: none until its texture is on the GPU.
+            let lightmap =
+                crate::texture_cache::lightmap_params(lightmap, texture_cache.as_deref());
+            terrain_draw_call(mr.mesh_id, model, splat, lightmap)
         })
         .collect();
 
@@ -1955,7 +1963,13 @@ mod tests {
             mean_weights: [0.25; 4],
         };
         let model = glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
-        let call = super::terrain_draw_call(42, model, &splat);
+        let lightmap = bsengine_rhi_wgpu::LightmapParams {
+            texture_id: 10,
+            direction_id: Some(11),
+            scale_offset: [0.5, 0.25, 0.125, 0.0625],
+        };
+        let call = super::terrain_draw_call(42, model, &splat, Some(lightmap));
+        assert_eq!(call.lightmap, Some(lightmap));
         assert_eq!(call.mesh_id, 42);
         assert_eq!(call.model, model);
         assert_eq!(call.layers, [1, 2, 3, 4]);

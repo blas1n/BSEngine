@@ -2466,6 +2466,27 @@ mod tests {
             }),
             "the draw carries the texture's id and the component's rectangle"
         );
+
+        // A terrain chunk's draw, given the `Lightmap` its terrain copied to
+        // it, carries the same -- and nothing before the upload.
+        let splat = crate::components::TerrainSplat {
+            weight_texture_id: 1,
+            layer_texture_ids: [2; 4],
+            layer_normal_texture_ids: [None; 4],
+            layer_orm_texture_ids: [None; 4],
+            mean_weights: [0.25; 4],
+        };
+        let chunk = |l: Option<&bsengine_core::Lightmap>, cache: Option<&TextureCache>| {
+            crate::plugin::terrain_draw_call(7, glam::Mat4::IDENTITY, &splat, l, cache).lightmap
+        };
+        let cache = app.world().get_resource::<TextureCache>();
+        assert_eq!(chunk(Some(&lightmap), cache), params(&app, Some(&lightmap)));
+        assert_eq!(chunk(None, cache), None, "a chunk of an unbaked terrain");
+        assert_eq!(
+            chunk(Some(&lightmap), Some(&TextureCache::default())),
+            None,
+            "a chunk whose atlas is not up yet"
+        );
     }
 
     /// A directional lightmap's directions are requested on the component's

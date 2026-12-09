@@ -34,7 +34,20 @@ pub struct BakeTriangle {
     /// Which renderer (index into the bake's renderer list) it belongs to,
     /// or [`NO_LIGHTMAP`].
     pub renderer: u32,
+    /// Texture coordinates (`Vertex::uv`), for a tracer that samples the
+    /// surface's albedo texture where a ray meets it.
+    pub uv: [Vec2; 3],
+    /// Which of the tracer's albedo textures `uv` reads, or [`NO_TEXTURE`]:
+    /// then `albedo` is the whole of the colour. With one, `albedo` is the
+    /// factor the texel is multiplied by. The bake's own tracers never
+    /// sample one (they read `albedo`, a texture's mean already in it); the
+    /// realtime GI's do (`bsengine-rhi-wgpu`'s GI albedo array).
+    pub texture: u32,
 }
+
+/// [`BakeTriangle::texture`] for a triangle whose colour is its `albedo`
+/// alone.
+pub const NO_TEXTURE: u32 = u32::MAX;
 
 /// [`BakeTriangle::renderer`] for a triangle that blocks and bounces light
 /// but has no lightmap of its own: it is in the tree every ray is traced

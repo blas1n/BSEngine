@@ -53,7 +53,9 @@ pub struct GpuNode {
     count: u32,
 }
 
-/// `Tri` in `trace.wgsl`: corners, the shading normal, albedo and emissive.
+/// `Tri` in `trace.wgsl`: corners, the shading normal, albedo and emissive,
+/// and the texture coordinates and albedo texture a tracer that samples one
+/// reads ([`BakeTriangle::texture`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuTri {
@@ -63,6 +65,12 @@ pub struct GpuTri {
     n: [f32; 4],
     albedo: [f32; 4],
     emissive: [f32; 4],
+    /// The first two corners' `uv`.
+    uv01: [f32; 4],
+    /// The third corner's `uv`, then the texture as a float -- its value,
+    /// not its bits: D3D12 flushes a float denormal to zero, which is every
+    /// small integer's bits -- or -1 for none.
+    uv2_texture: [f32; 4],
 }
 
 /// One light: `kind` 0 directional (`a` = direction, `c` = colour), 1 point
@@ -187,6 +195,17 @@ impl GpuGeometry {
                     n: v4(n),
                     albedo: v4(t.albedo),
                     emissive: v4(t.emissive),
+                    uv01: [t.uv[0].x, t.uv[0].y, t.uv[1].x, t.uv[1].y],
+                    uv2_texture: [
+                        t.uv[2].x,
+                        t.uv[2].y,
+                        if t.texture == crate::NO_TEXTURE {
+                            -1.0
+                        } else {
+                            t.texture as f32
+                        },
+                        0.0,
+                    ],
                 }
             })
             .collect();

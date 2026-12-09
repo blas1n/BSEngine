@@ -484,6 +484,8 @@ mod tests {
             albedo,
             emissive: Vec3::ZERO,
             renderer,
+            uv: [glam::Vec2::ZERO; 3],
+            texture: crate::NO_TEXTURE,
         };
         [tri(0, 1, 2), tri(0, 2, 3)]
     }

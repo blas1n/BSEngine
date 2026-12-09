@@ -556,6 +556,8 @@ mod tests {
                     albedo: Vec3::splat(rho),
                     emissive: Vec3::splat(e),
                     renderer: 0,
+                    uv: [glam::Vec2::ZERO; 3],
+                    texture: crate::NO_TEXTURE,
                 });
             }
         }
@@ -869,6 +871,8 @@ mod tests {
                     albedo: Vec3::splat(0.5),
                     emissive: Vec3::ZERO,
                     renderer: 0,
+                    uv: [glam::Vec2::ZERO; 3],
+                    texture: crate::NO_TEXTURE,
                 })
                 .to_vec()
         };

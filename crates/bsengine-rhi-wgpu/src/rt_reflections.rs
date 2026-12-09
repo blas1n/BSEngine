@@ -163,6 +163,8 @@ const TRACE_PASS_WGSL: &str = r#"
 @group(0) @binding(4) var sky: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> rt: RtParams;
 @group(0) @binding(6) var<storage, read> instances: array<GiInstance>;
+@group(0) @binding(7) var gi_albedo: texture_2d_array<f32>;
+@group(0) @binding(8) var gi_albedo_sampler: sampler;
 // The prepass's depth, and its normals and roughness: the screen-space
 // trace's own bind groups.
 @group(1) @binding(0) var depth_tex: texture_2d<f32>;
@@ -240,7 +242,7 @@ fn fs_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if hit.tri == NO_HIT {
         return vec4<f32>(0.0);
     }
-    let surface = hit_surface(hit);
+    let surface = hit_surface(hit, o, r);
     // The back of something: the ray started inside it, or the scene is
     // open there (a one-sided wall seen from behind). Neither is a colour to
     // reflect.
@@ -523,6 +525,8 @@ fn make_layouts(device: &wgpu::Device) -> Layouts {
                 sky_layout_entry(4, fragment),
                 uniform_layout_entry(5, fragment),
                 storage_layout_entry(6, fragment, true),
+                crate::gi_albedo::array_layout_entry(7, fragment),
+                crate::gi_albedo::sampler_layout_entry(8, fragment),
             ],
         }),
         temporal: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1001,6 +1005,14 @@ impl RtReflections {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: scene.instances.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(scene.albedo),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::Sampler(scene.albedo_sampler),
                 },
             ],
         });

@@ -22,6 +22,8 @@ type DrawCall = (u64, Mat4, Option<u64>, MaterialParams, Option<String>);
 struct Surface {
     surface: WgpuSurface,
     registry: GpuMeshRegistry,
+    /// The textures a renderer's `GiTexture` names, handed to every frame.
+    textures: bsengine_rhi_wgpu::texture::GpuTextureRegistry,
     draw_calls: Vec<DrawCall>,
     /// The view-projection and the eye: the identity and (0, 0, 5) unless a
     /// test sets a real camera.
@@ -40,9 +42,14 @@ impl Surface {
         let surface = WgpuSurface::offscreen_for_testing(64, 64)
             .expect("these tests need an adapter; a skip would look like a pass");
         let registry = GpuMeshRegistry::new(surface.device_arc());
+        let textures = bsengine_rhi_wgpu::texture::GpuTextureRegistry::new(
+            surface.device_arc(),
+            surface.queue_arc(),
+        );
         let mut s = Self {
             surface,
             registry,
+            textures,
             draw_calls: Vec::new(),
             camera: (Mat4::IDENTITY, Vec3::new(0.0, 0.0, 5.0)),
             sun: None,
@@ -50,6 +57,44 @@ impl Surface {
         };
         s.push_quad(corners, emissive);
         s
+    }
+
+    /// Adds another quad, black, with `uv` running 0..1 from the first corner
+    /// along each side (corners in order: (0,0), (1,0), (1,1), (0,1)), and
+    /// returns its mesh.
+    fn push_quad_uv(&mut self, corners: [Vec3; 4]) -> u64 {
+        let normal = (corners[1] - corners[0])
+            .cross(corners[2] - corners[0])
+            .normalize();
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let vertices: Vec<Vertex> = corners
+            .iter()
+            .zip(uvs)
+            .map(|(p, uv)| Vertex {
+                position: p.to_array(),
+                color: [1.0, 1.0, 1.0],
+                normal: normal.to_array(),
+                uv,
+                uv2: [0.0, 0.0],
+                tangent: [0.0; 4],
+            })
+            .collect();
+        let mesh_id = self.registry.register(&vertices, &[0, 1, 2, 0, 2, 3]);
+        self.draw_calls.push((
+            mesh_id,
+            Mat4::IDENTITY,
+            None,
+            MaterialParams {
+                metallic: 0.0,
+                roughness: 1.0,
+                base_color: Vec3::ZERO,
+                opacity: 1.0,
+                lightmap: None,
+                ..MaterialParams::default()
+            },
+            None,
+        ));
+        mesh_id
     }
 
     /// Adds another quad, black, emitting `emissive`.
@@ -115,7 +160,7 @@ impl Surface {
                         ..LightData::default()
                     },
                 },
-                None,
+                Some(&self.textures),
                 &std::collections::HashMap::new(),
                 &ui_state,
                 &std::collections::HashMap::new(),
@@ -288,6 +333,23 @@ impl GiScene {
         }
     }
 
+    /// A static quad whose albedo is `texture` times `factor`, its `uv`
+    /// running 0..1 from the first corner along each side; `mean` is the
+    /// colour it bounces where the texture has no layer.
+    fn add_textured(&mut self, corners: [Vec3; 4], factor: Vec3, texture: u64, mean: Vec3) {
+        let mesh_id = self.scene.push_quad_uv(corners);
+        self.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
+            mesh_id,
+            model: Mat4::IDENTITY,
+            albedo: mean,
+            emissive: Vec3::ZERO,
+            texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
+                id: texture,
+                albedo: factor,
+            }),
+        });
+    }
+
     fn add(&mut self, corners: [Vec3; 4], albedo: Vec3, emissive: Vec3) {
         self.scene.push_quad(corners, Vec3::ZERO);
         let mesh_id = self.scene.draw_calls.last().unwrap().0;
@@ -296,6 +358,7 @@ impl GiScene {
             model: Mat4::IDENTITY,
             albedo,
             emissive,
+            texture: None,
         });
     }
 
@@ -316,6 +379,7 @@ impl GiScene {
                 model,
                 albedo,
                 emissive,
+                texture: None,
             });
         self.dynamics.len() - 1
     }
@@ -336,6 +400,7 @@ impl GiScene {
                 model: Mat4::IDENTITY,
                 albedo,
                 emissive,
+                texture: None,
             });
         mesh_id
     }
@@ -362,6 +427,7 @@ impl GiScene {
                 model: Mat4::IDENTITY,
                 albedo,
                 emissive,
+                texture: None,
             });
         mesh_id
     }
@@ -435,6 +501,17 @@ impl GiScene {
             coeffs: c.map(|v| Vec3::new(v[0], v[1], v[2])),
         };
         sh.eval_irradiance(n) / std::f32::consts::PI
+    }
+
+    /// Pixel (x, y) of the last frame.
+    fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let pixels = self
+            .scene
+            .surface
+            .read_pixels()
+            .expect("offscreen readback");
+        let at = (y * 64 + x) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
     }
 
     /// The centre pixel of the last frame.
@@ -1285,6 +1362,7 @@ fn a_floors_vertex_colour_is_the_colour_it_bounces() {
                 model: Mat4::IDENTITY,
                 albedo: Vec3::splat(rho),
                 emissive: Vec3::ZERO,
+                texture: None,
             });
         }
         let input = s.input(floor_volume(), 0.0, 1 << 20);
@@ -1320,6 +1398,7 @@ fn renderers_sharing_a_mesh_share_its_tree_and_keep_their_materials() {
         model: ceiling_model(),
         albedo: Vec3::ZERO,
         emissive: Vec3::splat(1.0),
+        texture: None,
     });
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 3);
@@ -2225,6 +2304,8 @@ fn furnace_room_triangles() -> Vec<bsengine_bake::BakeTriangle> {
                 albedo: Vec3::splat(rho),
                 emissive: Vec3::splat(e),
                 renderer: 0,
+                uv: [glam::Vec2::ZERO; 3],
+                texture: bsengine_bake::NO_TEXTURE,
             });
         }
     }
@@ -3106,6 +3187,9 @@ enum Behind {
     /// card in front, not two halves side by side: a ray down the seam
     /// between two quads can slip through it.
     Split,
+    /// Grey, lit by the room's lamp, with a texture: red where x > 0, green
+    /// where x < 0 (`halves_texture`).
+    Textured,
 }
 
 /// A closed room whose back wall is a mirror -- white metal, nearly smooth --
@@ -3164,6 +3248,13 @@ impl MirrorRoom {
                     grey,
                     Vec3::new(2.0, 0.0, 0.0),
                 );
+                continue;
+            }
+            if i == 3 && matches!(behind, Behind::Textured) {
+                // `u` runs along -x from x = 3: the texture's left half
+                // (red) is the wall's x > 0.
+                let texture = halves_texture(&mut s, [255, 0, 0], [0, 255, 0]);
+                s.add_textured(quad_corners(min, u, v), grey, texture, Vec3::splat(0.3));
                 continue;
             }
             let emissive = match (i, behind) {
@@ -3899,5 +3990,306 @@ fn bench_rt_reflections() {
         times[2] - times[0],
         times[3] - times[0],
         times[4] - times[0]
+    );
+}
+
+// ---- albedo textures ------------------------------------------------------
+
+/// A 64 x 64 sRGB texture: `left` where u < 0.5, `right` past it. Larger
+/// than two texels so the halves stay pure but for a texel or two at the
+/// seam, once drawn down into a layer.
+fn halves_texture(s: &mut GiScene, left: [u8; 3], right: [u8; 3]) -> u64 {
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| {
+            let c = if i % 64 < 32 { left } else { right };
+            [c[0], c[1], c[2], 255]
+        })
+        .collect();
+    s.scene.textures.load_with(
+        64,
+        64,
+        &rgba,
+        bsengine_core::TextureImportSettings {
+            srgb: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// An sRGB byte as the GPU decodes it.
+fn srgb_to_linear(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+impl GiScene {
+    /// A moving quad placed by `model` whose albedo is `texture` times
+    /// `factor`, as [`Self::add_textured`]'s static one.
+    fn add_dynamic_textured(
+        &mut self,
+        corners: [Vec3; 4],
+        model: Mat4,
+        factor: Vec3,
+        texture: u64,
+        mean: Vec3,
+    ) {
+        let mesh_id = self.scene.push_quad_uv(corners);
+        self.dynamics
+            .push(bsengine_rhi_wgpu::realtime_gi::GiDynamic {
+                mesh_id,
+                model,
+                albedo: mean,
+                emissive: Vec3::ZERO,
+                texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
+                    id: texture,
+                    albedo: factor,
+                }),
+            });
+    }
+
+    /// The floor tests' sun straight down, `sun` bright, under a sky of `sky`.
+    fn sun_overhead(sun: f32, sky: f32) -> Self {
+        let mut s = GiScene::new(Vec3::splat(sky));
+        s.lights = vec![bsengine_bake::BakeLight::Directional {
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(sun),
+            contribution: bsengine_bake::Contribution::Indirect,
+        }];
+        s
+    }
+}
+
+/// A floor painted with a one-colour texture bounces that colour times its
+/// material's factor -- the texel, decoded from sRGB as the mesh shader
+/// decodes it, at the closed form the vertex-colour test holds: `factor *
+/// texel * (sun / PI + sky)`. Static (the triangle's layer) and moving (the
+/// instance's). The renderer's mean colour is blue on purpose: it is what
+/// stands in where the texture has no layer, and any of it here means the
+/// texture was not what the ray read.
+#[test]
+fn a_one_colour_texture_bounces_its_colour_times_the_factor() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let orange = [255, 128, 0];
+    let texel = Vec3::new(
+        srgb_to_linear(orange[0]),
+        srgb_to_linear(orange[1]),
+        srgb_to_linear(orange[2]),
+    );
+    let want = rho * texel * (sun / std::f32::consts::PI + sky);
+    let blue = Vec3::new(0.0, 0.0, rho);
+    for moving in [false, true] {
+        let mut s = GiScene::sun_overhead(sun, sky);
+        let texture = halves_texture(&mut s, orange, orange);
+        if moving {
+            s.add_dynamic_textured(
+                floor_quad(),
+                Mat4::IDENTITY,
+                Vec3::splat(rho),
+                texture,
+                blue,
+            );
+        } else {
+            s.add_textured(floor_quad(), Vec3::splat(rho), texture, blue);
+        }
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        assert_eq!(
+            s.scene.surface.gi_albedo_stats().live,
+            1,
+            "premise: the texture has a layer"
+        );
+        let below = s.irradiance(0, Vec3::NEG_Y);
+        assert!(
+            (below.x - want.x).abs() < want.x * 0.03
+                && (below.y - want.y).abs() < want.y * 0.03
+                && below.z < want.x * 0.03,
+            "moving: {moving}: the floor bounces its texture's orange: {below} vs {want}"
+        );
+    }
+}
+
+/// A dark texture keeps its colour: the layers are stored sRGB, as the
+/// texture was, so a dark texel keeps the precision eight bits give it
+/// there. Stored linear, sRGB 20 (0.0070) would come back as 2/255
+/// (0.0078), 12% too bright -- the bright texels of the test above are the
+/// same either way, which is why this one is dark.
+///
+/// No sky: the sky above rings into the probes' "down" through their three
+/// SH bands, an error of its own size, not the floor's -- at a floor this
+/// dark it was 7% of it, with the floor right.
+#[test]
+fn a_dark_texture_bounces_its_own_dark_colour() {
+    let (sky, sun) = (0.0f32, 3.0f32);
+    let texel = srgb_to_linear(20);
+    let want = texel * (sun / std::f32::consts::PI + sky);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let texture = halves_texture(&mut s, [20; 3], [20; 3]);
+    s.add_textured(floor_quad(), Vec3::ONE, texture, Vec3::ZERO);
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        (below.x - want).abs() < want * 0.04,
+        "the floor bounces its own dark grey: {below} vs {want}"
+    );
+}
+
+/// Where the ray lands on the texture is the colour it brings back: a floor
+/// red for x < 0 and green for x > 0 lights the probe over each half with
+/// that half's colour. A mean colour per triangle -- all the tracers had
+/// before -- lights both alike, yellow; so does a texture sampled at one
+/// place for the whole triangle.
+///
+/// The moving floor is built 50 units off along -x and placed back by its
+/// model, so its texture is found only through the ray in the mesh's own
+/// space: the world's ray, met against the mesh's triangles, lands half the
+/// texture away -- the other colour under each probe.
+#[test]
+fn a_floor_bounces_its_texture_where_each_ray_lands() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    // The halves' mean: what the renderer bounced before.
+    let mean = Vec3::new(rho * 0.5, rho * 0.5, 0.0);
+    for moving in [false, true] {
+        let mut s = GiScene::sun_overhead(sun, sky);
+        // The floor's `u` runs along +x from x = -50.
+        let texture = halves_texture(&mut s, [255, 0, 0], [0, 255, 0]);
+        if moving {
+            let off = Vec3::new(-50.0, 0.0, 0.0);
+            s.add_dynamic_textured(
+                floor_quad().map(|p| p + off),
+                Mat4::from_translation(-off),
+                Vec3::splat(rho),
+                texture,
+                mean,
+            );
+        } else {
+            s.add_textured(floor_quad(), Vec3::splat(rho), texture, mean);
+        }
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        // Probes 0 and 1: the volume's first row, at x = -1 and x = +1.
+        let (left, right) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+        assert!(
+            left.x > 3.0 * left.y && right.y > 3.0 * right.x,
+            "moving: {moving}: red under the left probe, green under the right: {left}, {right}"
+        );
+    }
+}
+
+/// A texture with no layer -- one the registry does not hold, as a texture
+/// still loading is -- bounces the renderer's mean colour, as every texture
+/// did before they were sampled. And a texture that arrives after the
+/// geometry was built rebuilds it, and the floor then bounces the texture.
+/// The mean and the factor are the same grey on purpose: what changes when
+/// the texture arrives is its layer and nothing else, so it is the layer
+/// that has to start the rebuild.
+#[test]
+fn a_texture_with_no_layer_bounces_the_renderers_mean() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let grey = Vec3::splat(rho);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    s.add_textured(floor_quad(), grey, 999_999, grey);
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    assert_eq!(s.scene.surface.gi_albedo_stats().live, 0, "no layer");
+    let want = rho * (sun / std::f32::consts::PI + sky);
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        (below - Vec3::splat(want)).abs().max_element() < want * 0.03,
+        "the mean's grey: {below} vs {want}"
+    );
+
+    // Now it arrives: nothing about the renderer changes but its texture.
+    let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+    s.statics[0].texture = Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
+        id: red,
+        albedo: grey,
+    });
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let now = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        now.x > want * 0.9 && now.y < want * 0.03,
+        "the arrived texture's red: {now}"
+    );
+}
+
+/// Two renderers with one texture share one layer, drawn once; the texture
+/// reloaded (a new generation) is drawn again and its new colour is what
+/// the probes then see; and a texture nothing names any more gives its
+/// layer up.
+#[test]
+fn a_layer_is_shared_redrawn_when_its_texture_changes_and_freed() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let texture = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+    s.add_textured(floor_quad(), Vec3::splat(rho), texture, Vec3::ZERO);
+    // A second renderer with the same texture, far off.
+    s.add_textured(
+        quad_corners(Vec3::new(400.0, 0.0, 0.0), Vec3::X, Vec3::Y),
+        Vec3::splat(rho),
+        texture,
+        Vec3::ZERO,
+    );
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let stats = s.scene.surface.gi_albedo_stats();
+    assert_eq!((stats.live, stats.drawn), (1, 1), "one layer, drawn once");
+    let red = s.irradiance(0, Vec3::NEG_Y);
+    assert!(red.x > 3.0 * red.y, "premise: red first: {red}");
+
+    let green: Vec<u8> = (0..64 * 64).flat_map(|_| [0, 255, 0, 255]).collect();
+    assert!(s.scene.textures.replace_with(
+        texture,
+        64,
+        64,
+        &green,
+        bsengine_core::TextureImportSettings {
+            srgb: true,
+            ..Default::default()
+        },
+    ));
+    s.run(&input, 6);
+    let stats = s.scene.surface.gi_albedo_stats();
+    assert_eq!(
+        (stats.live, stats.drawn),
+        (1, 2),
+        "the same layer, drawn again"
+    );
+    let now = s.irradiance(0, Vec3::NEG_Y);
+    assert!(now.y > 3.0 * now.x, "the probes see the new green: {now}");
+
+    for st in &mut s.statics {
+        st.texture = None;
+    }
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 1);
+    assert_eq!(
+        s.scene.surface.gi_albedo_stats().live,
+        0,
+        "the layer is freed"
+    );
+}
+
+/// The mirror shows the texture on the wall behind the camera where each
+/// ray lands on it: the wall is red for x > 0 and green for x < 0, and the
+/// mirror -- facing the camera square on -- shows x > 0 on the right of the
+/// frame. The wall's mean colour is yellow on both sides, which is what a
+/// reflection showed before.
+///
+/// Measured: `[0, 161, 0]` on the left, `[195, 0, 0]` on the right.
+#[test]
+fn a_mirror_reflects_the_texture_on_the_wall_behind_the_camera() {
+    let mut room = MirrorRoom::new(Behind::Textured, true, false);
+    room.centre(Some(bsengine_core::RayTracedReflections::default()), false);
+    let (left, right) = (room.s.pixel(32 - 10, 32), room.s.pixel(32 + 10, 32));
+    let (l, r) = (left.map(i32::from), right.map(i32::from));
+    assert!(
+        r[0] > r[1] + 40 && l[1] > l[0] + 40,
+        "red reflected on the right, green on the left: {left:?}, {right:?}"
     );
 }

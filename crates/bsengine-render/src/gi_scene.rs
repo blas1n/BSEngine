@@ -124,10 +124,13 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
 
 /// Every terrain chunk ([`TerrainSplat`]), as the lightmap bake traces it:
 /// blocking and bouncing the light the lightmaps and the baked probes are
-/// made of, with no lightmap of its own -- the probes light a terrain, as
-/// they do in Unity with "Receive GI: Light Probes". A chunk is never
-/// [`LightmapStatic`] (the engine spawns it); one marked [`ExcludeFromGi`]
-/// stays out, as realtime GI leaves it out. `resolution_scale` is unused.
+/// made of. A chunk is never [`LightmapStatic`] (the engine spawns it); its
+/// `Terrain` may be, and then the bake gives all of that terrain's chunks
+/// one lightmap rectangle (Unity's "Receive GI: Lightmaps"); otherwise the
+/// probes light it ("Receive GI: Light Probes"). Which terrain a chunk is
+/// of is `bsengine-app`'s to say, so the bake sorts them. One marked
+/// [`ExcludeFromGi`] stays out, as realtime GI leaves it out.
+/// `resolution_scale` is unused: the terrain's own is.
 ///
 /// Before this the bake saw no ground under a terrain scene: a static house
 /// on it was baked lit from below by the sky, with none of the grass's

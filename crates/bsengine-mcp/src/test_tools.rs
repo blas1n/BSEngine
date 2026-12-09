@@ -363,7 +363,8 @@ fn bake_lightmaps_tool(registry: Arc<SessionRegistry>) -> McpTool {
     McpTool {
         name: "game_bake_lightmaps".to_string(),
         description: "Bakes a game scene's lightmaps: every entity with a `LightmapStatic` \
-            component gets indirect light (sky and bounces) -- and the direct light and \
+            component (a `Terrain` too: its chunks share one rectangle) gets indirect light \
+            (sky and bounces) -- and the direct light and \
             shadows of every light whose `bake_mode` is `Baked` -- written to \
             `assets/lightmaps/<scene>/lightmap_<n>.png` with a `<scene>.lightmaps` file beside \
             the scene, which loading the scene reads back. Scripts do not run during the bake \

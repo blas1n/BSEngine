@@ -327,8 +327,22 @@ pub fn generate_chunks_with_splatmap(
                             lx as f32 / lod_texels_x as f32,
                             lz as f32 / lod_texels_z as f32,
                         ],
-                        // Terrain gets its own (planar) lightmap UVs in a later change.
-                        uv2: [0.0, 0.0],
+                        // The whole terrain's [0,1]², by where the vertex
+                        // is (`position` above) rather than by heightmap
+                        // texel: a lightmapped terrain owns one atlas
+                        // rectangle (Unity's single `lightmapScaleOffset`
+                        // per terrain), and every chunk reads its own part
+                        // of it. By position, an LOD's vertex reads what
+                        // LOD 0's at the same spot does -- a texel index
+                        // would not, since the strided last step can
+                        // overshoot the heightmap -- and the shared edge
+                        // of two chunks reads one value from both sides.
+                        uv2: [
+                            (cx as f32 + lx as f32 * world_step / params.chunk_size)
+                                / chunks_x as f32,
+                            (cz as f32 + lz as f32 * world_step / params.chunk_size)
+                                / chunks_z as f32,
+                        ],
                         tangent: [0.0; 4],
                     });
                 }
@@ -437,6 +451,59 @@ mod tests {
         };
         let chunks = generate_chunks(&hm, &params);
         assert_eq!(chunks.len(), 4); // still produces the requested grid, no panic
+    }
+
+    /// Every chunk vertex's `uv2` is where it stands on the whole terrain,
+    /// in `[0,1]²` -- at every LOD stride. That is what lets one atlas
+    /// rectangle light the whole terrain: an LOD swap that moved the
+    /// lightmap, or two chunks that disagreed on their shared edge, would
+    /// show as a seam. A texel-index uv2 (`hx / (width - 1)`) fails here:
+    /// on this 8-wide map chunk 0's last column is texel 4, 4/7 of the way,
+    /// while it stands half-way.
+    #[test]
+    fn uv2_is_the_vertex_place_on_the_whole_terrain_at_every_stride() {
+        let mut data = vec![0u16; 8 * 8];
+        for (i, v) in data.iter_mut().enumerate() {
+            *v = (i as u16 * 700) % u16::MAX;
+        }
+        let hm = HeightmapAsset {
+            width: 8,
+            height: 8,
+            data,
+        };
+        let params = ChunkParams {
+            chunk_count: (2, 2),
+            chunk_size: 10.0,
+            height_scale: 3.0,
+        };
+        let extent = 2.0 * params.chunk_size;
+        for stride in [1, 2] {
+            let chunks = generate_chunks_with_splatmap(&hm, &params, None, stride);
+            let (mut min, mut max) = ([f32::MAX; 2], [f32::MIN; 2]);
+            for chunk in &chunks {
+                for v in &chunk.vertices {
+                    let want = [
+                        (chunk.world_offset.0 + v.position[0]) / extent,
+                        (chunk.world_offset.1 + v.position[2]) / extent,
+                    ];
+                    for k in 0..2 {
+                        assert!(
+                            (v.uv2[k] - want[k]).abs() < 1e-6,
+                            "stride {stride}: a vertex at {:?} of chunk {:?} reads uv2 {:?},                              not its place {want:?}",
+                            v.position,
+                            chunk.world_offset,
+                            v.uv2
+                        );
+                        min[k] = min[k].min(v.uv2[k]);
+                        max[k] = max[k].max(v.uv2[k]);
+                    }
+                }
+            }
+            // The premise: the chunks span the whole rectangle, so the
+            // check above saw the corners and the inner edges, not one
+            // chunk's patch.
+            assert_eq!((min, max), ([0.0; 2], [1.0; 2]), "stride {stride}");
+        }
     }
 
     #[test]

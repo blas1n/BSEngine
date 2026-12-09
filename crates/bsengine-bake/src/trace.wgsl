@@ -16,7 +16,10 @@ struct Node {
     count: u32,
 };
 // Corners, the shading normal (already turned to face the side the vertex
-// normals face, as `trace.rs` turns it), albedo and emissive.
+// normals face, as `trace.rs` turns it), albedo and emissive; the corners'
+// texture coordinates (`uv01.xy`, `uv01.zw`, `uv2_texture.xy`) and which
+// albedo texture they read (`uv2_texture.z`, -1 for none), for a consumer
+// that samples one at a hit (`gpu_scene::GpuTri`).
 struct Tri {
     p0: vec4<f32>,
     p1: vec4<f32>,
@@ -24,6 +27,8 @@ struct Tri {
     n: vec4<f32>,
     albedo: vec4<f32>,
     emissive: vec4<f32>,
+    uv01: vec4<f32>,
+    uv2_texture: vec4<f32>,
 };
 
 // A component of exactly zero makes the slab test 0 * inf = NaN; a tiny
@@ -45,16 +50,19 @@ fn box_hit(lo: vec3<f32>, hi: vec3<f32>, o: vec3<f32>, inv: vec3<f32>, t_max: f3
 
 // Moller-Trumbore; t <= 0 for a miss.
 fn tri_hit(i: u32, o: vec3<f32>, d: vec3<f32>) -> f32 {
-    let t = tris[i];
-    let e1 = t.p1.xyz - t.p0.xyz;
-    let e2 = t.p2.xyz - t.p0.xyz;
+    // The corners alone, not the whole `Tri`: a test is three of its eight
+    // vec4s, and a copy of the struct is a load of all of them on a driver
+    // that does not drop the rest.
+    let p0 = tris[i].p0.xyz;
+    let e1 = tris[i].p1.xyz - p0;
+    let e2 = tris[i].p2.xyz - p0;
     let p = cross(d, e2);
     let det = dot(e1, p);
     if abs(det) < 1e-12 {
         return -1.0;
     }
     let inv = 1.0 / det;
-    let s = o - t.p0.xyz;
+    let s = o - p0;
     let b1 = dot(s, p) * inv;
     if b1 < 0.0 || b1 > 1.0 {
         return -1.0;

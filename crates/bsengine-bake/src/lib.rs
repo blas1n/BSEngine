@@ -24,7 +24,7 @@ pub mod trace;
 
 pub use gpu::{is_hardware, GpuBaker};
 pub use pack::{Packing, Placement};
-pub use scene::{BakeLight, BakeTriangle, Contribution, Sky, NO_LIGHTMAP};
+pub use scene::{BakeLight, BakeTriangle, Contribution, Sky, NO_LIGHTMAP, NO_TEXTURE};
 pub use trace::{Texel, TraceSettings};
 
 use bvh::Bvh;
@@ -392,6 +392,8 @@ mod tests {
             albedo,
             emissive: Vec3::ZERO,
             renderer,
+            uv: [glam::Vec2::ZERO; 3],
+            texture: crate::NO_TEXTURE,
         };
         [tri(0, 1, 2), tri(0, 2, 3)]
     }

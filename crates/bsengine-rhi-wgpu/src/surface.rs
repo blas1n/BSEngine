@@ -8527,6 +8527,16 @@ impl WgpuSurface {
         self.realtime_gi.as_ref().map_or(0, |g| g.updates)
     }
 
+    /// The realtime GI's albedo array ([`crate::gi_albedo`]): its layers and
+    /// how many it has drawn, for tests.
+    #[doc(hidden)]
+    pub fn gi_albedo_stats(&self) -> crate::gi_albedo::GiAlbedoStats {
+        self.realtime_gi
+            .as_ref()
+            .map(|g| g.albedo.stats())
+            .unwrap_or_default()
+    }
+
     /// Whether the probe grid holds a baked volume, for the same reason.
     #[doc(hidden)]
     pub fn has_baked_probe_volume(&self) -> bool {
@@ -9353,6 +9363,7 @@ impl WgpuSurface {
                 device,
                 &self.queue,
                 registry,
+                tex_registry,
                 &self.probe_buffer,
                 grid,
                 &input,
@@ -9370,6 +9381,7 @@ impl WgpuSurface {
                                 &self.device,
                                 &self.queue,
                                 registry,
+                                tex_registry,
                                 &self.probe_buffer,
                                 grid,
                                 &input,

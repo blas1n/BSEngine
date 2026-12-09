@@ -23,6 +23,8 @@ pub mod cookie;
 /// Decals, accumulated into a buffer the opaque pass folds into its albedo.
 pub mod decals;
 pub mod froxel;
+/// Material textures as the GI's tracers sample them: one small layer each.
+pub mod gi_albedo;
 /// Screen-space translate/rotate gizmo math and drawing.
 pub mod gizmo;
 mod gles_gate;

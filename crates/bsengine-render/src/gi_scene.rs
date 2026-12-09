@@ -41,6 +41,9 @@ pub struct StaticRow {
     pub emissive: Vec3,
     /// `LightmapStatic::resolution_scale`, for the bake's packing.
     pub resolution_scale: f32,
+    /// The albedo texture and the base colour it is multiplied by
+    /// ([`surface_of`]), for a tracer that samples it where a ray lands.
+    pub texture: Option<(u64, Vec3)>,
 }
 
 /// What GI bounces light off an entity with, `(albedo, emissive)`.
@@ -95,6 +98,19 @@ fn surface_of(
     )
 }
 
+/// The albedo texture a tracer samples where a ray meets the renderer, and
+/// the base colour it multiplies -- [`surface_of`]'s albedo without the
+/// texture's mean, which stands in where the texture cannot be sampled. A
+/// terrain chunk has none: its colour is its layers mixed by its splat
+/// weights, which one texture does not hold.
+fn albedo_texture(mat: Option<&Material>, splat: Option<&TerrainSplat>) -> Option<(u64, Vec3)> {
+    if splat.is_some() {
+        return None;
+    }
+    let m = mat?;
+    Some((m.texture_id?, *m.base_color))
+}
+
 /// Every [`LightmapStatic`] entity with a mesh, in entity order.
 pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
     let mut q = world.query::<(
@@ -111,6 +127,7 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
         .map(|(entity, s, mesh, t, gt, mat, splat)| {
             let (albedo, emissive) = surface_of(mat, splat, cache);
             StaticRow {
+                texture: albedo_texture(mat, splat),
                 entity,
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
@@ -148,6 +165,7 @@ pub fn terrain_rows(world: &mut World) -> Vec<StaticRow> {
         .map(|(entity, mesh, t, gt, splat)| {
             let (albedo, emissive) = surface_of(None, Some(splat), cache);
             StaticRow {
+                texture: None,
                 entity,
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
@@ -170,6 +188,8 @@ pub struct DynamicRow {
     pub albedo: Vec3,
     /// As [`StaticRow::emissive`].
     pub emissive: Vec3,
+    /// As [`StaticRow::texture`].
+    pub texture: Option<(u64, Vec3)>,
 }
 
 /// Every other renderer realtime GI traces, in entity order: each one with a
@@ -194,6 +214,7 @@ pub fn dynamic_rows(world: &mut World) -> Vec<DynamicRow> {
         .map(|(mesh, t, gt, mat, splat, _)| {
             let (albedo, emissive) = surface_of(mat, splat, cache);
             DynamicRow {
+                texture: albedo_texture(mat, splat),
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
                 albedo,
@@ -419,5 +440,74 @@ mod tests {
             .collect();
         tubes.sort();
         assert_eq!(tubes, [false, true]);
+    }
+    /// What a tracer samples reaches both kinds of row: a textured
+    /// material's texture with its base colour alone -- the mean that the
+    /// row's `albedo` carries is what stands in without a layer, and
+    /// multiplying it in again would darken every textured hit -- and
+    /// nothing for an untextured material, no material, or a terrain chunk
+    /// (its colour is four layers mixed, which one texture does not hold).
+    #[test]
+    fn a_rows_albedo_texture_is_its_materials_with_the_base_colour() {
+        let mut world = World::new();
+        let base = Vec3::new(0.5, 1.0, 0.25);
+        let textured = Material {
+            texture_id: Some(5),
+            base_color: base.into(),
+            ..Default::default()
+        };
+        let plain = Material {
+            base_color: base.into(),
+            ..Default::default()
+        };
+        let splat = TerrainSplat {
+            weight_texture_id: 1,
+            layer_texture_ids: [2; 4],
+            layer_normal_texture_ids: [None; 4],
+            layer_orm_texture_ids: [None; 4],
+            mean_weights: [0.25; 4],
+        };
+        let renderer = || (crate::MeshRenderer { mesh_id: 1 }, Transform::default());
+        for statik in [true, false] {
+            let spawn = |world: &mut World, mat: Option<Material>, terrain: bool| {
+                let mut e = world.spawn(renderer());
+                if statik {
+                    e.insert(LightmapStatic::default());
+                }
+                if let Some(m) = mat {
+                    e.insert(m);
+                }
+                if terrain {
+                    e.insert(splat);
+                }
+                e.id()
+            };
+            let a = spawn(&mut world, Some(textured.clone()), false);
+            let b = spawn(&mut world, Some(plain.clone()), false);
+            let c = spawn(&mut world, None, false);
+            let d = spawn(&mut world, Some(textured.clone()), true);
+            let rows: Vec<(Entity, Option<(u64, Vec3)>)> = if statik {
+                static_rows(&mut world)
+                    .into_iter()
+                    .map(|r| (r.entity, r.texture))
+                    .collect()
+            } else {
+                // Dynamic rows carry no entity: the order is the world's.
+                let ids = [a, b, c, d];
+                dynamic_rows(&mut world)
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(r, e)| (e, r.texture))
+                    .collect()
+            };
+            let of = |e: Entity| rows.iter().find(|(x, _)| *x == e).map(|(_, t)| *t);
+            assert_eq!(of(a), Some(Some((5, base))), "static: {statik}");
+            assert_eq!(of(b), Some(None), "static: {statik}");
+            assert_eq!(of(c), Some(None), "static: {statik}");
+            assert_eq!(of(d), Some(None), "static: {statik}");
+            for e in [a, b, c, d] {
+                world.despawn(e);
+            }
+        }
     }
 }

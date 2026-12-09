@@ -146,6 +146,9 @@ pub(crate) fn feed_realtime_gi(world: &mut World, mut sky_cache: Local<SkyCache>
                 model: r.model,
                 albedo: r.albedo,
                 emissive: r.emissive,
+                texture: r
+                    .texture
+                    .map(|(id, albedo)| bsengine_rhi_wgpu::realtime_gi::GiTexture { id, albedo }),
             })
             .collect();
         let dynamics = gi_scene::dynamic_rows(world)
@@ -155,6 +158,9 @@ pub(crate) fn feed_realtime_gi(world: &mut World, mut sky_cache: Local<SkyCache>
                 model: r.model,
                 albedo: r.albedo,
                 emissive: r.emissive,
+                texture: r
+                    .texture
+                    .map(|(id, albedo)| bsengine_rhi_wgpu::realtime_gi::GiTexture { id, albedo }),
             })
             .collect();
         let lights = gi_scene::lights(world, gi_scene::realtime_contribution);

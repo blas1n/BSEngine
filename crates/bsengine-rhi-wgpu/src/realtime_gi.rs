@@ -504,22 +504,71 @@ fn instance_ray(i: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> InstanceRay {
 // entity that draws it. A moving mesh's triangle albedo is its vertex
 // colour alone (`world_triangles` with a white material), which belongs to
 // the mesh and so is shared too: the instance's albedo multiplies it.
+//
+// Where the renderer's albedo texture has a layer of `gi_albedo`
+// (`crate::gi_albedo`) -- the triangle's `uv2_texture.z` for the static
+// tree, the instance's `albedo.w` for a moving mesh, -1 for none -- the
+// texel at the hit multiplies it too, as the mesh shader's `texture *
+// vertex colour * base colour`: the albedo there is then the material's
+// factor without the texture's mean, which stands in only where there is
+// no layer. The texel is found by the hit's barycentrics, from the same
+// ray the tree walk met the triangle with -- in the mesh's own space for an
+// instance, as `instance_ray` sends it there. Level 0 of the layer, whatever
+// the distance: choosing a level by the ray's footprint is a later change.
+//
+// The includer declares `gi_albedo: texture_2d_array<f32>` and
+// `gi_albedo_sampler: sampler`, as it declares `instances` and `tris`.
 struct HitSurface {
     n: vec3<f32>,
     albedo: vec3<f32>,
     emissive: vec3<f32>,
 };
-fn hit_surface(hit: Hit) -> HitSurface {
-    let tri = tris[hit.tri];
+fn hit_normal(hit: Hit) -> vec3<f32> {
+    let n = tris[hit.tri].n.xyz;
     if hit.instance == NO_HIT {
-        return HitSurface(tri.n.xyz, tri.albedo.xyz, tri.emissive.xyz);
+        return n;
     }
-    let inst = instances[hit.instance];
-    return HitSurface(
-        normalize(inst.normal_to_world * tri.n.xyz),
-        tri.albedo.xyz * inst.albedo.xyz,
-        inst.emissive.xyz,
-    );
+    return normalize(instances[hit.instance].normal_to_world * n);
+}
+// Where on triangle `i` the ray `o + t d` crosses its plane, as the weights
+// of its second and third corners (Moller-Trumbore's, as `tri_hit` finds).
+fn hit_barycentrics(i: u32, o: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
+    let p0 = tris[i].p0.xyz;
+    let e1 = tris[i].p1.xyz - p0;
+    let e2 = tris[i].p2.xyz - p0;
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if abs(det) < 1e-12 {
+        return vec2<f32>(0.0);
+    }
+    let inv = 1.0 / det;
+    let s = o - p0;
+    return vec2<f32>(dot(s, p) * inv, dot(d, cross(s, e1)) * inv);
+}
+fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> HitSurface {
+    let tri = tris[hit.tri];
+    var n = tri.n.xyz;
+    var albedo = tri.albedo.xyz;
+    var emissive = tri.emissive.xyz;
+    var layer = tri.uv2_texture.z;
+    var ro = o;
+    var rd = d;
+    if hit.instance != NO_HIT {
+        let inst = instances[hit.instance];
+        n = normalize(inst.normal_to_world * n);
+        albedo = albedo * inst.albedo.xyz;
+        emissive = inst.emissive.xyz;
+        layer = inst.albedo.w;
+        ro = (inst.world_to_local * vec4<f32>(o, 1.0)).xyz;
+        rd = (inst.world_to_local * vec4<f32>(d, 0.0)).xyz;
+    }
+    if layer >= 0.0 {
+        let b = hit_barycentrics(hit.tri, ro, rd);
+        let uv = tri.uv01.xy * (1.0 - b.x - b.y) + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
+        let texel = textureSampleLevel(gi_albedo, gi_albedo_sampler, uv, i32(layer + 0.5), 0.0);
+        albedo = albedo * texel.rgb;
+    }
+    return HitSurface(n, albedo, emissive);
 }
 
 "#;
@@ -556,6 +605,8 @@ struct GiParams {
 @group(0) @binding(4) var sky: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> gi: GiParams;
 @group(0) @binding(6) var<storage, read> instances: array<GiInstance>;
+@group(0) @binding(7) var gi_albedo: texture_2d_array<f32>;
+@group(0) @binding(8) var gi_albedo_sampler: sampler;
 
 // How many of `instances` this update traces: the hooks in
 // [`INSTANCES_WGSL`] ask, and each shader that includes them answers.
@@ -615,7 +666,7 @@ fn trace_ray(o: vec3<f32>, d: vec3<f32>, max_dist: f32) -> RayResult {
     if hit.tri == NO_HIT {
         return RayResult(sky_radiance(d), max_dist);
     }
-    let surface = hit_surface(hit);
+    let surface = hit_surface(hit, o, d);
     let ng = surface.n;
     let dist = min(hit.t, max_dist);
     // A back face: the probe sees the inside of something.
@@ -767,7 +818,7 @@ fn cs_update(
         let hit = traverse(p, d, 3.0e38, false);
         var dist = RELOCATE_MISS;
         if hit.tri != NO_HIT {
-            dist = select(hit.t, -hit.t, dot(hit_surface(hit).n, d) >= 0.0);
+            dist = select(hit.t, -hit.t, dot(hit_normal(hit), d) >= 0.0);
         }
         fixed_hits[lid] = vec4<f32>(d, dist);
     }
@@ -851,10 +902,38 @@ pub struct GiStatic {
     pub mesh_id: u64,
     /// Local to world.
     pub model: Mat4,
-    /// The base colour light bounces with.
+    /// The base colour light bounces with -- its texture's mean colour in
+    /// it -- where the texture cannot be sampled.
     pub albedo: Vec3,
     /// Emitted radiance.
     pub emissive: Vec3,
+    /// Its albedo texture, which a ray samples where it hits.
+    pub texture: Option<GiTexture>,
+}
+
+/// A renderer's albedo texture, as the tracers sample it
+/// ([`crate::gi_albedo`]): where it has a layer, the hit's colour is
+/// `albedo` times the texel (times the vertex colour), the material's own
+/// product; where it has none -- not on the GPU yet, or the array full --
+/// the renderer's mean `albedo` stands in, as it did before textures were
+/// sampled at all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GiTexture {
+    /// The texture in the `GpuTextureRegistry`.
+    pub id: u64,
+    /// What the texel is multiplied by: the material's base colour, without
+    /// the texture's mean that the renderer's `albedo` carries.
+    pub albedo: Vec3,
+}
+
+/// A layer as `GiInstance::albedo.w` holds it: its value as a float, -1
+/// for [`bsengine_bake::NO_TEXTURE`].
+fn layer_value(layer: u32) -> f32 {
+    if layer == bsengine_bake::NO_TEXTURE {
+        -1.0
+    } else {
+        layer as f32
+    }
 }
 
 /// One moving entity, as the update traces it: its mesh's own tree, met
@@ -866,10 +945,12 @@ pub struct GiDynamic {
     pub mesh_id: u64,
     /// Local to world, this frame.
     pub model: Mat4,
-    /// The base colour light bounces with.
+    /// The base colour light bounces with, as [`GiStatic::albedo`].
     pub albedo: Vec3,
     /// Emitted radiance.
     pub emissive: Vec3,
+    /// Its albedo texture, as [`GiStatic::texture`].
+    pub texture: Option<GiTexture>,
 }
 
 /// Most moving instances one update traces. Every ray tests each one's box,
@@ -944,6 +1025,8 @@ pub fn world_triangles(
             normals: [0, 1, 2]
                 .map(|k| (normal_matrix * Vec3::from(v(k).normal)).normalize_or_zero()),
             uv2: [0, 1, 2].map(|k| Vec2::from(v(k).uv2)),
+            uv: [0, 1, 2].map(|k| Vec2::from(v(k).uv)),
+            texture: bsengine_bake::NO_TEXTURE,
             albedo: albedo
                 * ([0, 1, 2]
                     .map(|k| Vec3::from(v(k).color))
@@ -959,7 +1042,7 @@ pub fn world_triangles(
 /// A hash of the static set and of the meshes the moving entities draw (in
 /// ascending id order): what decides when the geometry is rebuilt. Where the
 /// moving entities are is not in it -- that is uploaded every frame.
-fn signature(statics: &[GiStatic], dynamic_meshes: &[u64]) -> u64 {
+fn signature(statics: &[GiStatic], layers: &[u32], dynamic_meshes: &[u64]) -> u64 {
     // FNV-1a over the bits: stable across runs, unlike `DefaultHasher`, which
     // a test comparing two surfaces would otherwise trip over.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -980,6 +1063,12 @@ fn signature(statics: &[GiStatic], dynamic_meshes: &[u64]) -> u64 {
         }
     }
     eat(statics.len() as u32);
+    // Which albedo layer each static's triangles read: a texture that
+    // arrives, or a layer taken by another, is a rebuild, as an albedo that
+    // changes is.
+    for &l in layers {
+        eat(l);
+    }
     for id in dynamic_meshes {
         eat(*id as u32);
         eat((*id >> 32) as u32);
@@ -1056,7 +1145,8 @@ fn instances(
     trees: &std::collections::HashMap<u64, MeshTree>,
     volume: &ProbeVolumeParams,
 ) -> (Vec<GpuInstance>, bool) {
-    let (kept, _, over) = instances_with_sources(dynamics, trees, volume);
+    let layers = vec![bsengine_bake::NO_TEXTURE; dynamics.len()];
+    let (kept, _, over) = instances_with_sources(dynamics, &layers, trees, volume);
     (kept, over)
 }
 
@@ -1064,6 +1154,7 @@ fn instances(
 /// skinned instance's box is recomputed from on the GPU.
 fn instances_with_sources(
     dynamics: &[GiDynamic],
+    layers: &[u32],
     trees: &std::collections::HashMap<u64, MeshTree>,
     volume: &ProbeVolumeParams,
 ) -> (Vec<GpuInstance>, Vec<usize>, bool) {
@@ -1094,7 +1185,10 @@ fn instances_with_sources(
                     root: tree.root,
                     hi: hi.to_array(),
                     tri_base: tree.tri_base,
-                    albedo: d.albedo.extend(0.0).to_array(),
+                    // The albedo layer in `w`, as a float's value (D3D12
+                    // flushes a denormal, which a small integer's bits are),
+                    // -1 for none: `INSTANCES_WGSL`'s `hit_surface`.
+                    albedo: d.albedo.extend(layer_value(layers[source])).to_array(),
                     emissive: d.emissive.extend(0.0).to_array(),
                 },
                 source,
@@ -1188,6 +1282,9 @@ struct Node {
     hi: vec3<f32>,
     count: u32,
 };
+// `trace.wgsl`'s, to the byte: the refit rewrites the corners and the normal
+// in place, and a shorter copy would put triangle k's corners where triangle
+// k-1's texture coordinates are.
 struct Tri {
     p0: vec4<f32>,
     p1: vec4<f32>,
@@ -1195,6 +1292,8 @@ struct Tri {
     n: vec4<f32>,
     albedo: vec4<f32>,
     emissive: vec4<f32>,
+    uv01: vec4<f32>,
+    uv2_texture: vec4<f32>,
 };
 struct GiInstance {
     world_to_local: mat4x4<f32>,
@@ -1334,6 +1433,8 @@ fn cs_instance_bounds(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct Readback {
     signature: u64,
     statics: Vec<GiStatic>,
+    /// Per static, the albedo layer its triangles read, or `NO_TEXTURE`.
+    layers: Vec<u32>,
     /// Per static: (vertex offset, vertex bytes, index offset, index bytes)
     /// in `staging`, or `None` for a mesh that was not there to copy.
     ranges: Vec<Option<(u64, u64, u64, u64)>>,
@@ -1549,6 +1650,8 @@ pub(crate) struct RealtimeGi {
     pub(crate) instances_traced: u32,
     /// Whether the cap has been warned about (once a process, not a frame).
     warned_over_cap: bool,
+    /// The renderers' albedo textures, as the tracers sample them.
+    pub(crate) albedo: crate::gi_albedo::GiAlbedoArray,
 }
 
 /// [`RealtimeGi::trace_scene`]: the buffers a tracer over the GI's scene
@@ -1560,6 +1663,9 @@ pub(crate) struct TraceScene<'a> {
     pub(crate) scene: &'a wgpu::Buffer,
     pub(crate) sky: &'a wgpu::Texture,
     pub(crate) instance_count: u32,
+    /// The albedo textures' array and its sampler ([`crate::gi_albedo`]).
+    pub(crate) albedo: &'a wgpu::TextureView,
+    pub(crate) albedo_sampler: &'a wgpu::Sampler,
 }
 
 /// One device's layout and pipelines.
@@ -1596,6 +1702,8 @@ fn shared(device: &Arc<wgpu::Device>) -> (Arc<wgpu::BindGroupLayout>, Arc<Mutex<
                 sky_layout_entry(4, compute),
                 uniform_layout_entry(5, compute),
                 storage_layout_entry(6, compute, true),
+                crate::gi_albedo::array_layout_entry(7, compute),
+                crate::gi_albedo::sampler_layout_entry(8, compute),
             ],
         }),
     );
@@ -1649,6 +1757,7 @@ impl RealtimeGi {
             instances,
             instances_traced: 0,
             warned_over_cap: false,
+            albedo: crate::gi_albedo::GiAlbedoArray::new(device),
             sky: None,
             geometry: None,
             readback: None,
@@ -1733,6 +1842,8 @@ impl RealtimeGi {
             scene: &self.scene,
             sky,
             instance_count: self.instances_traced,
+            albedo: self.albedo.view(),
+            albedo_sampler: self.albedo.sampler(),
         })
     }
 
@@ -1764,10 +1875,11 @@ impl RealtimeGi {
         queue: &wgpu::Queue,
         registry: &GpuMeshRegistry,
         statics: &[GiStatic],
+        layers: &[u32],
         dynamics: &[GiDynamic],
     ) {
         let dynamic_meshes = traceable_meshes(registry, dynamics);
-        let sig = signature(statics, &dynamic_meshes);
+        let sig = signature(statics, layers, &dynamic_meshes);
         if self.geometry.as_ref().is_some_and(|g| g.signature == sig)
             || self.readback.as_ref().is_some_and(|r| r.signature == sig)
         {
@@ -1824,6 +1936,7 @@ impl RealtimeGi {
         self.readback = Some(Readback {
             signature: sig,
             statics: statics.to_vec(),
+            layers: layers.to_vec(),
             ranges,
             meshes,
             staging,
@@ -1884,10 +1997,16 @@ impl RealtimeGi {
                 }
                 mesh_triangles.push((*id, local, lo, hi));
             }
-            for (s, range) in readback.statics.iter().zip(&readback.ranges) {
+            for ((s, range), &layer) in readback
+                .statics
+                .iter()
+                .zip(&readback.ranges)
+                .zip(&readback.layers)
+            {
                 let Some((vo, vb, io, ib)) = *range else {
                     continue;
                 };
+                let first = triangles.len();
                 let vertices: &[Vertex] =
                     bytemuck::cast_slice(&bytes[vo as usize..(vo + vb) as usize]);
                 let indices: &[u32] = bytemuck::cast_slice(&bytes[io as usize..(io + ib) as usize]);
@@ -1900,6 +2019,9 @@ impl RealtimeGi {
                     0,
                     &mut triangles,
                 );
+                for t in &mut triangles[first..] {
+                    t.texture = layer;
+                }
             }
         }
         readback.staging.unmap();
@@ -2086,12 +2208,46 @@ impl RealtimeGi {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         registry: &GpuMeshRegistry,
+        textures: Option<&crate::texture::GpuTextureRegistry>,
         probe_buffer: &wgpu::Buffer,
         grid: crate::surface::ProbeGridLayout,
         input: &RealtimeGiInput,
         timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> Result<bool, usize> {
-        self.request_geometry(device, queue, registry, &input.statics, &input.dynamics);
+        // Each renderer's albedo texture, a layer of the array if it can
+        // have one; where it has, its triangles carry the factor the texel
+        // is multiplied by, and where not, its mean colour as before.
+        let wanted: Vec<u64> = input
+            .statics
+            .iter()
+            .filter_map(|s| s.texture)
+            .chain(input.dynamics.iter().filter_map(|d| d.texture))
+            .map(|t| t.id)
+            .collect();
+        let assigned = self.albedo.update(device, queue, textures, &wanted);
+        let resolve = |albedo: Vec3, texture: Option<GiTexture>| match texture
+            .and_then(|t| Some((t.albedo, *assigned.get(&t.id)?)))
+        {
+            Some((factor, layer)) => (factor, layer),
+            None => (albedo, bsengine_bake::NO_TEXTURE),
+        };
+        let (statics, static_layers): (Vec<GiStatic>, Vec<u32>) = input
+            .statics
+            .iter()
+            .map(|s| {
+                let (albedo, layer) = resolve(s.albedo, s.texture);
+                (GiStatic { albedo, ..*s }, layer)
+            })
+            .unzip();
+        let (dynamics, dynamic_layers): (Vec<GiDynamic>, Vec<u32>) = input
+            .dynamics
+            .iter()
+            .map(|d| {
+                let (albedo, layer) = resolve(d.albedo, d.texture);
+                (GiDynamic { albedo, ..*d }, layer)
+            })
+            .unzip();
+        self.request_geometry(device, queue, registry, &statics, &static_layers, &dynamics);
         // Lands a readback the GPU has finished; never blocks.
         let _ = device.poll(wgpu::PollType::Poll);
         self.land_geometry(device, registry);
@@ -2192,7 +2348,8 @@ impl RealtimeGi {
         // Where the moving entities are now: uploaded every update, so a
         // moved one is traced where it is, with no rebuild.
         let (frame_instances, sources, over_cap) = instances_with_sources(
-            &input.dynamics,
+            &dynamics,
+            &dynamic_layers,
             &self.geometry.as_ref().expect("checked above").trees,
             &volume,
         );
@@ -2277,6 +2434,14 @@ impl RealtimeGi {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: self.instances.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(self.albedo.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::Sampler(self.albedo.sampler()),
                 },
             ],
         });
@@ -2880,6 +3045,7 @@ mod tests {
             model: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
             albedo: Vec3::ONE,
             emissive: Vec3::ZERO,
+            texture: None,
         }
     }
 

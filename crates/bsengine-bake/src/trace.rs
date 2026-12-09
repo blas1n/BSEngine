@@ -205,6 +205,8 @@ mod tests {
             albedo,
             emissive: Vec3::ZERO,
             renderer: 0,
+            uv: [glam::Vec2::ZERO; 3],
+            texture: crate::NO_TEXTURE,
         };
         [
             tri([min, min + u, min + u + v]),

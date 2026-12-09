@@ -4112,6 +4112,28 @@ fn a_one_colour_texture_bounces_its_colour_times_the_factor() {
     }
 }
 
+/// A dark texture keeps its colour: the layers are stored sRGB, as the
+/// texture was, so a dark texel keeps the precision eight bits give it
+/// there. Stored linear, sRGB 20 (0.0070) would come back as 2/255
+/// (0.0078), 12% too bright -- the bright texels of the test above are the
+/// same either way, which is why this one is dark.
+#[test]
+fn a_dark_texture_bounces_its_own_dark_colour() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let texel = srgb_to_linear(20);
+    let want = texel * (sun / std::f32::consts::PI + sky);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let texture = halves_texture(&mut s, [20; 3], [20; 3]);
+    s.add_textured(floor_quad(), Vec3::ONE, texture, Vec3::ZERO);
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        (below.x - want).abs() < want * 0.04,
+        "the floor bounces its own dark grey: {below} vs {want}"
+    );
+}
+
 /// Where the ray lands on the texture is the colour it brings back: a floor
 /// red for x < 0 and green for x > 0 lights the probe over each half with
 /// that half's colour. A mean colour per triangle -- all the tracers had

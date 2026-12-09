@@ -4117,9 +4117,13 @@ fn a_one_colour_texture_bounces_its_colour_times_the_factor() {
 /// there. Stored linear, sRGB 20 (0.0070) would come back as 2/255
 /// (0.0078), 12% too bright -- the bright texels of the test above are the
 /// same either way, which is why this one is dark.
+///
+/// No sky: the sky above rings into the probes' "down" through their three
+/// SH bands, an error of its own size, not the floor's -- at a floor this
+/// dark it was 7% of it, with the floor right.
 #[test]
 fn a_dark_texture_bounces_its_own_dark_colour() {
-    let (sky, sun) = (0.2f32, 3.0f32);
+    let (sky, sun) = (0.0f32, 3.0f32);
     let texel = srgb_to_linear(20);
     let want = texel * (sun / std::f32::consts::PI + sky);
     let mut s = GiScene::sun_overhead(sun, sky);

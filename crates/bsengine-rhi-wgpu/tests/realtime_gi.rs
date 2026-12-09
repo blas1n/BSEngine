@@ -4157,38 +4157,37 @@ fn a_floor_bounces_its_texture_where_each_ray_lands() {
 /// A texture with no layer -- one the registry does not hold, as a texture
 /// still loading is -- bounces the renderer's mean colour, as every texture
 /// did before they were sampled. And a texture that arrives after the
-/// geometry was built rebuilds it: the floor then bounces the texture.
+/// geometry was built rebuilds it, and the floor then bounces the texture.
+/// The mean and the factor are the same grey on purpose: what changes when
+/// the texture arrives is its layer and nothing else, so it is the layer
+/// that has to start the rebuild.
 #[test]
 fn a_texture_with_no_layer_bounces_the_renderers_mean() {
     let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let grey = Vec3::splat(rho);
     let mut s = GiScene::sun_overhead(sun, sky);
-    s.add_textured(
-        floor_quad(),
-        Vec3::splat(rho),
-        999_999,
-        Vec3::new(0.0, 0.0, rho),
-    );
+    s.add_textured(floor_quad(), grey, 999_999, grey);
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 6);
     assert_eq!(s.scene.surface.gi_albedo_stats().live, 0, "no layer");
     let want = rho * (sun / std::f32::consts::PI + sky);
     let below = s.irradiance(0, Vec3::NEG_Y);
     assert!(
-        (below.z - want).abs() < want * 0.03 && below.x < want * 0.03,
-        "the mean's blue: {below} vs {want}"
+        (below - Vec3::splat(want)).abs().max_element() < want * 0.03,
+        "the mean's grey: {below} vs {want}"
     );
 
-    // Now it arrives: nothing about the renderer changed but its texture.
+    // Now it arrives: nothing about the renderer changes but its texture.
     let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
     s.statics[0].texture = Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
         id: red,
-        albedo: Vec3::splat(rho),
+        albedo: grey,
     });
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 6);
     let now = s.irradiance(0, Vec3::NEG_Y);
     assert!(
-        now.x > want * 0.9 && now.z < want * 0.03,
+        now.x > want * 0.9 && now.y < want * 0.03,
         "the arrived texture's red: {now}"
     );
 }

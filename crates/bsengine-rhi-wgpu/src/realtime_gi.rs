@@ -513,8 +513,20 @@ fn instance_ray(i: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> InstanceRay {
 // factor without the texture's mean, which stands in only where there is
 // no layer. The texel is found by the hit's barycentrics, from the same
 // ray the tree walk met the triangle with -- in the mesh's own space for an
-// instance, as `instance_ray` sends it there. Level 0 of the layer, whatever
-// the distance: choosing a level by the ray's footprint is a later change.
+// instance, as `instance_ray` sends it there.
+//
+// The level of the layer is the ray's footprint there, by ray cones
+// (Akenine-Moller et al., Ray Tracing Gems ch. 20, as UE's and DXR's
+// samples choose it): `cone` is the width of the ray's cone at `o` and the
+// angle it spreads by, so it is `cone.x + cone.y * t` wide where it lands,
+// and the level is that width in texels, across the surface as it is
+// tilted to the ray. Level 0 at every distance -- all this had before --
+// reads one texel where a ray stands for a patch of many, so a fine
+// pattern far away comes back as whichever texel the ray happened to
+// land on: a probe's light that swings with each frame's rotation of its
+// rays, a mirror that sparkles pixel to pixel. The caller says how wide
+// its ray is: a probe's ray stands for its share of the sphere, a
+// reflection's for the pixel it was traced from.
 //
 // The includer declares `gi_albedo: texture_2d_array<f32>` and
 // `gi_albedo_sampler: sampler`, as it declares `instances` and `tris`.
@@ -545,7 +557,31 @@ fn hit_barycentrics(i: u32, o: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
     let s = o - p0;
     return vec2<f32>(dot(s, p) * inv, dot(d, cross(s, e1)) * inv);
 }
-fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> HitSurface {
+// The level of the layer a ray `ro + t rd` (in triangle `i`'s own space)
+// reads at triangle `i`, `width` wide there in the world. `rd` is the
+// world's unit direction through the instance's inverse transform, so
+// its length is how much shorter a world distance is in the mesh's space:
+// the width goes into the mesh's space by it, where the triangle's area
+// is. The texels' area over the triangle's (both twice the area, which
+// cancels) is the triangle's texel density -- per texel side, so half its
+// log -- whatever its size or how its UVs are stretched; dividing by the
+// cosine widens the footprint where the ray meets the surface aslant.
+fn hit_texture_lod(i: u32, rd: vec3<f32>, width: f32) -> f32 {
+    let tri = tris[i];
+    let e1 = tri.p1.xyz - tri.p0.xyz;
+    let e2 = tri.p2.xyz - tri.p0.xyz;
+    let c = cross(e1, e2);
+    let pa = length(c);
+    let t1 = tri.uv01.zw - tri.uv01.xy;
+    let t2 = tri.uv2_texture.xy - tri.uv01.xy;
+    let size = vec2<f32>(textureDimensions(gi_albedo, 0));
+    let ta = abs(t1.x * t2.y - t2.x * t1.y) * size.x * size.y;
+    let len = length(rd);
+    let cos_t = abs(dot(rd, c)) / max(len * pa, 1e-20);
+    let texel_side = sqrt(max(ta, 1e-20) / max(pa, 1e-20));
+    return log2(max(width * len * texel_side / max(cos_t, 1e-3), 1e-20));
+}
+fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>, cone: vec2<f32>) -> HitSurface {
     let tri = tris[hit.tri];
     var n = tri.n.xyz;
     var albedo = tri.albedo.xyz;
@@ -565,7 +601,8 @@ fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> HitSurface {
     if layer >= 0.0 {
         let b = hit_barycentrics(hit.tri, ro, rd);
         let uv = tri.uv01.xy * (1.0 - b.x - b.y) + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
-        let texel = textureSampleLevel(gi_albedo, gi_albedo_sampler, uv, i32(layer + 0.5), 0.0);
+        let lod = max(hit_texture_lod(hit.tri, rd, cone.x + cone.y * hit.t), 0.0);
+        let texel = textureSampleLevel(gi_albedo, gi_albedo_sampler, uv, i32(layer + 0.5), lod);
         albedo = albedo * texel.rgb;
     }
     return HitSurface(n, albedo, emissive);
@@ -666,7 +703,10 @@ fn trace_ray(o: vec3<f32>, d: vec3<f32>, max_dist: f32) -> RayResult {
     if hit.tri == NO_HIT {
         return RayResult(sky_radiance(d), max_dist);
     }
-    let surface = hit_surface(hit, o, d);
+    // Each of the probe's rays stands for its share of the sphere: a cone
+    // of that solid angle, from the probe's centre.
+    let spread = sqrt(4.0 * PI / f32(gi.rays));
+    let surface = hit_surface(hit, o, d, vec2<f32>(0.0, spread));
     let ng = surface.n;
     let dist = min(hit.t, max_dist);
     // A back face: the probe sees the inside of something.

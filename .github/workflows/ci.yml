@@ -54,6 +54,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The Ubuntu job builds more than the others -- the workspace, wasm32,
+      # QuickJS, then release compiles for two Android targets last -- all
+      # into one target/ on the runner's root disk. On 2026-12-09 and -10
+      # two PRs in a row (#2114, #2115) failed in that last step, 85+ minutes
+      # in, with "No space left on device"; master, a few files smaller,
+      # still fit, and a rerun of the same commit passed. So the margin was
+      # gone, and every PR would have been a coin toss on a rerun.
+      #
+      # This removes preinstalled toolchains nothing in this job uses (the
+      # usual list for Rust projects on hosted runners): .NET, GHC, Swift,
+      # Boost and the CodeQL bundle. Kept, because steps below use them:
+      # the Android SDK and NDK (`ANDROID_HOME`, `ANDROID_NDK_LATEST_HOME`),
+      # the JDK (keytool, bundletool), Node and Chrome (the browser steps;
+      # their SwiftShader is Chrome's, not /usr/share/swift). `df` before and
+      # after puts the margin in the log, so the next time it runs short the
+      # numbers are there to read instead of guessed.
+      - name: Free disk space (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift \
+            /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL"
+          df -h /
+
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt

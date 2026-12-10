@@ -3190,6 +3190,14 @@ enum Behind {
     /// Grey, lit by the room's lamp, with a texture: red where x > 0, green
     /// where x < 0 (`halves_texture`).
     Textured,
+    /// Grey, lit by the room's lamp, with a 256 x 256 texture of red and
+    /// green squares this many texels on a side (`checker_texture`).
+    Checker(u32),
+    /// The plain grey wall, with a 1 m square panel hung in front of it,
+    /// turned 70 degrees about the vertical so the mirror's rays meet it
+    /// aslant, wearing a red and green checker of squares this many texels
+    /// on a side.
+    Slanted(u32),
 }
 
 /// A closed room whose back wall is a mirror -- white metal, nearly smooth --
@@ -3257,6 +3265,11 @@ impl MirrorRoom {
                 s.add_textured(quad_corners(min, u, v), grey, texture, Vec3::splat(0.3));
                 continue;
             }
+            if let (3, Behind::Checker(cell)) = (i, behind) {
+                let texture = checker_texture(&mut s, cell, [255, 0, 0], [0, 255, 0]);
+                s.add_textured(quad_corners(min, u, v), grey, texture, Vec3::splat(0.3));
+                continue;
+            }
             let emissive = match (i, behind) {
                 (3, Behind::Red) => Vec3::new(2.0, 0.0, 0.0),
                 _ => Vec3::ZERO,
@@ -3268,6 +3281,18 @@ impl MirrorRoom {
                 s.scene.draw_calls[mirror].3.metallic = 1.0;
                 s.scene.draw_calls[mirror].3.roughness = 0.05;
             }
+        }
+        if let Behind::Slanted(cell) = behind {
+            let turn = glam::Mat3::from_rotation_y(70f32.to_radians());
+            let centre = Vec3::new(0.0, 1.5, 2.5);
+            let (u, v) = (turn * Vec3::NEG_X, Vec3::Y);
+            let texture = checker_texture(&mut s, cell, [255, 0, 0], [0, 255, 0]);
+            s.add_textured(
+                quad_corners(centre - (u + v) * 0.5, u, v),
+                grey,
+                texture,
+                Vec3::splat(0.3),
+            );
         }
         let panel = panel.then(|| {
             // Facing -z, toward the mirror, a little in front of the wall
@@ -4016,6 +4041,27 @@ fn halves_texture(s: &mut GiScene, left: [u8; 3], right: [u8; 3]) -> u64 {
     )
 }
 
+/// A 256 x 256 sRGB texture -- a layer's size, so the layer holds every
+/// texel as it is -- of `a` and `b` squares `cell` texels on a side.
+fn checker_texture(s: &mut GiScene, cell: u32, a: [u8; 3], b: [u8; 3]) -> u64 {
+    let rgba: Vec<u8> = (0..256u32 * 256)
+        .flat_map(|i| {
+            let (x, y) = (i % 256 / cell, i / 256 / cell);
+            let c = if (x + y) % 2 == 0 { a } else { b };
+            [c[0], c[1], c[2], 255]
+        })
+        .collect();
+    s.scene.textures.load_with(
+        256,
+        256,
+        &rgba,
+        bsengine_core::TextureImportSettings {
+            srgb: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// An sRGB byte as the GPU decodes it.
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
@@ -4291,5 +4337,185 @@ fn a_mirror_reflects_the_texture_on_the_wall_behind_the_camera() {
     assert!(
         r[0] > r[1] + 40 && l[1] > l[0] + 40,
         "red reflected on the right, green on the left: {left:?}, {right:?}"
+    );
+}
+
+// ---- the level a ray reads -------------------------------------------------
+
+/// The ratio of red to green in each of `pixels`, and how far apart the
+/// largest and smallest are, over their mean: 0 for a wall whose squares
+/// every pixel sees mixed alike, large where some pixels see one colour's
+/// squares and some the other's.
+fn red_green_swing(pixels: &[[u8; 3]]) -> f32 {
+    let ratios: Vec<f32> = pixels
+        .iter()
+        .map(|p| (p[0] as f32 + 1.0) / (p[1] as f32 + 1.0))
+        .collect();
+    let (lo, hi) = ratios
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+    (hi - lo) / (ratios.iter().sum::<f32>() / ratios.len() as f32)
+}
+
+/// A floor of one-texel black and white squares, far below the probes,
+/// lights them the same update after update. Each of a probe's 256 rays
+/// stands for a cone of its share of the sphere, over a metre wide where
+/// it reaches the floor, and reads the level of the texture that wide: an
+/// even grey. Read at level 0, a ray brings back the one square it happens
+/// to land on -- black or white by where this update's turn of the ray set
+/// drops it -- and the probe's light swings with each update's rotation.
+///
+/// And the grey is the squares' mean: the same as a floor of one grey of
+/// half their linear brightness (sRGB 188), measured alike -- not a closed
+/// form, which this probe, 5 m up with the floor's edge 50 m away, misses
+/// by its own 10% (the sky ringing into "down", the floor short of the
+/// horizon), with level 0 too.
+///
+/// Static, and moving: a floor built eight times as large and placed by a
+/// model that shrinks it back, so the ray's cone has to go into the mesh's
+/// space -- where it is eight times wider -- to read the level it reads on
+/// the static floor.
+///
+/// Hysteresis 0, so each update is its own rays alone.
+///
+/// Measured, eight updates: within 1.0% of each other, at 0.517..0.522
+/// against the grey floor's 0.520; at level 0, 0.473..0.529 (11%).
+#[test]
+fn a_fine_texture_far_below_lights_the_probes_steadily() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let volume = ProbeVolumeParams {
+        origin: Vec3::new(-1.0, 5.0, -1.0),
+        extent: Vec3::splat(2.0),
+        resolution: [2, 2, 2],
+    };
+    // Premise: a texel of the 100 m floor is smaller than the ray's cone
+    // anywhere it lands, 5 m and more below.
+    let texel = 100.0 / 256.0;
+    let cone = 5.0 * (4.0 * std::f32::consts::PI / 256.0).sqrt();
+    assert!(
+        cone > 2.0 * texel,
+        "premise: {cone} m cones over {texel} m texels"
+    );
+    let probe = |squares: bool, moving: bool| {
+        let mut s = GiScene::sun_overhead(sun, sky);
+        let texture = if squares {
+            checker_texture(&mut s, 1, [255; 3], [0; 3])
+        } else {
+            checker_texture(&mut s, 1, [188; 3], [188; 3])
+        };
+        if moving {
+            s.add_dynamic_textured(
+                floor_quad().map(|p| p * 8.0),
+                Mat4::from_scale(Vec3::splat(1.0 / 8.0)),
+                Vec3::ONE,
+                texture,
+                Vec3::splat(0.5),
+            );
+        } else {
+            s.add_textured(floor_quad(), Vec3::ONE, texture, Vec3::splat(0.5));
+        }
+        let input = s.input(volume, 0.0, 1 << 20);
+        s.run(&input, 2);
+        (0..8)
+            .map(|_| {
+                s.run(&input, 1);
+                s.irradiance(0, Vec3::NEG_Y).x
+            })
+            .collect::<Vec<f32>>()
+    };
+    for moving in [false, true] {
+        let seen = probe(true, moving);
+        let grey = probe(false, moving)[7];
+        let (lo, hi) = seen
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        assert!(
+            (hi - lo) / grey < 0.03,
+            "moving: {moving}: the same light every update: {seen:?}"
+        );
+        assert!(
+            (lo - grey).abs() < grey * 0.03,
+            "moving: {moving}: the squares' mean grey: {lo} vs {grey}"
+        );
+    }
+}
+
+/// The mirror shows a far wall of red and green squares, four texels on a
+/// side, as the even yellow they make together, pixel by pixel: the
+/// reflected ray is as wide as the pixel it was traced from, which at the
+/// wall covers about a dozen texels -- three squares -- and reads the level
+/// where a texel is the two by two of squares, from level 3 up. The width
+/// is the pixel's at the mirror, 5 m from the camera, spread by the
+/// pixel's angle over the 6 m back: either part alone leaves the cone
+/// under eight texels, where level 2 -- whole squares, red or green -- is
+/// part of what each pixel reads. Read at level 0, each pixel is the square
+/// its ray lands on.
+///
+/// Measured: `[163, 122, 0]` .. `[169, 128, 0]`, red over green within
+/// 1.2%; with no width at the mirror, 26%; with no spread, 43%; at level
+/// 0, `[207, 0, 0]` beside `[88, 159, 0]`.
+#[test]
+fn a_mirror_shows_a_far_fine_texture_as_its_mean() {
+    let mut room = MirrorRoom::new(Behind::Checker(4), true, false);
+    room.centre(Some(bsengine_core::RayTracedReflections::default()), false);
+    let pixels: Vec<[u8; 3]> = (0..8).map(|k| room.s.pixel(28 + k, 30 + k % 3)).collect();
+    let swing = red_green_swing(&pixels);
+    assert!(
+        pixels.iter().all(|p| p[0] > 40 && p[1] > 40),
+        "premise: the wall is in the mirror, lit: {pixels:?}"
+    );
+    assert!(
+        swing < 0.1,
+        "red and green alike in every pixel: {pixels:?} ({swing})"
+    );
+}
+
+/// A surface met aslant is read as widely as the ray's footprint across
+/// it: the panel, turned 70 degrees from the mirror's rays, takes each
+/// pixel's cone three times as far along it as a square-on wall would --
+/// up past level 6, where a texel is two by two of its 32-texel squares,
+/// and every pixel down the panel is the same mix of red and green. Taken
+/// as square on, the cone reads level 5 too, whole squares, and the pixels
+/// lean red or green by which squares they land on.
+///
+/// Measured, x = 32, y = 30 to 34: `[140, 100, 0]` .. `[129, 91, 0]`, red
+/// over green 1.40 to 1.42; without the slant, 1.15 to 1.72; at level 0,
+/// `[0, 149, 0]` and `[177, 0, 0]`.
+#[test]
+fn a_mirror_reads_a_slanted_texture_as_wide_as_its_footprint() {
+    let mut room = MirrorRoom::new(Behind::Slanted(32), true, false);
+    room.centre(Some(bsengine_core::RayTracedReflections::default()), false);
+    let column: Vec<[u8; 3]> = (30..35).map(|y| room.s.pixel(32, y)).collect();
+    let swing = red_green_swing(&column);
+    assert!(
+        column.iter().all(|p| p[2] < 10 && p[0] > 40 && p[1] > 40),
+        "premise: the panel, not the grey wall around it (blue), is in these pixels: {column:?}"
+    );
+    assert!(
+        swing < 0.1,
+        "red and green alike down the panel: {column:?} ({swing})"
+    );
+}
+
+/// The level is no wider than the ray: the mirror's seam between the
+/// wall's red and green halves stays sharp two pixels either side of it.
+/// A cone four times as wide -- two levels up -- smears each half into the
+/// other there.
+///
+/// Measured, x = 28 to 35: `[0, 173, 0]` .. `[206, 0, 0]`, the seam over
+/// three pixels; two levels up, `[39, 170, 0]` .. `[205, 15, 0]`.
+#[test]
+fn a_mirror_keeps_a_seam_as_sharp_as_its_pixels() {
+    let mut room = MirrorRoom::new(Behind::Textured, true, false);
+    room.centre(Some(bsengine_core::RayTracedReflections::default()), false);
+    let row: Vec<[u8; 3]> = (26..38).map(|x| room.s.pixel(x, 32)).collect();
+    let (green, red) = (row[2], row[9]);
+    assert!(
+        green[1] > 150 && red[0] > 150,
+        "premise: green left of the seam, red right: {row:?}"
+    );
+    assert!(
+        green[0] < 15 && red[1] < 10,
+        "no red two pixels left of it, no green two right: {row:?}"
     );
 }

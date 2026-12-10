@@ -242,7 +242,17 @@ fn fs_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if hit.tri == NO_HIT {
         return vec4<f32>(0.0);
     }
-    let surface = hit_surface(hit, o, r);
+    // The ray's cone is the screen pixel's, reflected: as wide at the
+    // surface as the pixel is at that distance, spreading by the pixel's
+    // angle -- the next pixel's point at the same depth, over the distance
+    // to this one -- as a flat mirror keeps it (Ray Tracing Gems ch. 20,
+    // without its curvature term: the prepass has no curvature to give).
+    // A rough lobe is not widened here: each frame's ray is one direction
+    // of the lobe, and the temporal blend averages the lobe's texels.
+    let next = world_at(coord + vec2<i32>(1, 0), depth, dims);
+    let pixel_angle = length(next - world) / max(length(to_surface), 1e-6);
+    let cone = vec2<f32>(pixel_angle * length(to_surface), pixel_angle);
+    let surface = hit_surface(hit, o, r, cone);
     // The back of something: the ray started inside it, or the scene is
     // open there (a one-sided wall seen from behind). Neither is a colour to
     // reflect.

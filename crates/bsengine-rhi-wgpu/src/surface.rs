@@ -1179,6 +1179,14 @@ const TILE_SIZE: f32 = 2.0;
 @group(3) @binding(0) var t_layers: texture_2d_array<f32>;
 @group(3) @binding(1) var t_weight: texture_2d<f32>;
 @group(3) @binding(2) var s_terrain: sampler;
+// What the layers are read through: repeating, as `tiled_uv` runs over the
+// whole terrain, and trilinear. The weights keep `s_terrain`, which clamps --
+// a weight texture repeated would blend a chunk's edge with its far side.
+// Before this the layers were read through `s_terrain` too, so a layer tiled
+// once, in the 2 m square at the world origin, and everywhere else was its
+// edge texels stretched out (one texel past both x and z of 2 m), at one mip
+// level picked nearest.
+@group(3) @binding(6) var s_layers: sampler;
 // Each layer's tangent-space normal map, the same way. A layer without one
 // has nothing in its array layer, and `has_normal` says so.
 @group(3) @binding(3) var t_layer_normals: texture_2d_array<f32>;
@@ -1210,7 +1218,7 @@ struct TerrainLayers {
 // branch -- the flag is per draw, so one would be uniform, but `select` keeps
 // that from having to be argued.
 fn layer_normal(l: i32, uv: vec2<f32>) -> vec3<f32> {
-    let mapped = textureSample(t_layer_normals, s_terrain, uv, l).xyz * 2.0 - vec3<f32>(1.0);
+    let mapped = textureSample(t_layer_normals, s_layers, uv, l).xyz * 2.0 - vec3<f32>(1.0);
     return select(vec3<f32>(0.0, 0.0, 1.0), mapped, terrain_layers.has_normal[l] > 0.5);
 }
 // Layer `l`'s occlusion, roughness and metallic. A layer with an ORM map
@@ -1221,7 +1229,7 @@ fn layer_normal(l: i32, uv: vec2<f32>) -> vec3<f32> {
 // (rough, not metallic), so a factor of 0 metallic would leave a metallic
 // map nothing to show. Unity's terrain does the same with a layer's mask map.
 fn layer_orm(l: i32, uv: vec2<f32>) -> vec3<f32> {
-    let mapped = textureSample(t_layer_orms, s_terrain, uv, l).rgb;
+    let mapped = textureSample(t_layer_orms, s_layers, uv, l).rgb;
     let own = vec3<f32>(1.0, model_data.roughness, model_data.metallic);
     return select(own, mapped, terrain_layers.has_orm[l] > 0.5);
 }
@@ -1258,10 +1266,10 @@ fn surface(in: VertOut) -> Surface {
         layer_normal(0, tiled_uv) * w.r + layer_normal(1, tiled_uv) * w.g
             + layer_normal(2, tiled_uv) * w.b + layer_normal(3, tiled_uv) * w.a
     );
-    let c0 = textureSample(t_layers, s_terrain, tiled_uv, 0).rgb;
-    let c1 = textureSample(t_layers, s_terrain, tiled_uv, 1).rgb;
-    let c2 = textureSample(t_layers, s_terrain, tiled_uv, 2).rgb;
-    let c3 = textureSample(t_layers, s_terrain, tiled_uv, 3).rgb;
+    let c0 = textureSample(t_layers, s_layers, tiled_uv, 0).rgb;
+    let c1 = textureSample(t_layers, s_layers, tiled_uv, 1).rgb;
+    let c2 = textureSample(t_layers, s_layers, tiled_uv, 2).rgb;
+    let c3 = textureSample(t_layers, s_layers, tiled_uv, 3).rgb;
     s.albedo = (c0 * w.r + c1 * w.g + c2 * w.b + c3 * w.a) * in.col * model_data.base_color;
     let orm = layer_orm(0, tiled_uv) * w.r + layer_orm(1, tiled_uv) * w.g
         + layer_orm(2, tiled_uv) * w.b + layer_orm(3, tiled_uv) * w.a;
@@ -3422,9 +3430,10 @@ fn light_bgl_entries(cube_arrays: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
 /// The binding of the lightmap array in group 2.
 const LIGHTMAP_BINDING: u32 = 22;
 /// The terrain's group 3: the layers' colours as one array (0), the weight
-/// texture (1), the sampler both are read through (2), the layers' normal
-/// maps as one array (3), which layers have a normal map and which an ORM
-/// map (4), and the layers' ORM maps as one array (5). Arrays
+/// texture (1), the clamping sampler the weights are read through (2), the
+/// layers' normal maps as one array (3), which layers have a normal map and
+/// which an ORM map (4), the layers' ORM maps as one array (5), and the
+/// repeating sampler every layer is read through (6). Arrays
 /// rather than a texture per layer for the sixteen-texture limit; see
 /// `terrain_layers`. A function for the same test as [`light_bgl_entries`].
 fn terrain_texture_bgl_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -3459,6 +3468,12 @@ fn terrain_texture_bgl_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             count: None,
         },
         texture(5, wgpu::TextureViewDimension::D2Array),
+        wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ]
 }
 
@@ -4257,6 +4272,10 @@ pub struct WgpuSurface {
     terrain_probe_capture_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     terrain_reflection_capture_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     terrain_bgl: std::sync::Arc<wgpu::BindGroupLayout>,
+    /// What the terrain's layers are read through (`s_layers`): repeating
+    /// and trilinear, the way a material texture imported with the default
+    /// settings is read (`TextureImportSettings`: linear, repeat, mips).
+    terrain_layer_sampler: wgpu::Sampler,
     /// The terrain's layers, each kind as one array (`crate::terrain_layers`).
     terrain_layers: crate::terrain_layers::TerrainLayerArrays,
     /// `TerrainLayersUniform` for each combination of layers with a normal
@@ -6739,6 +6758,16 @@ impl WgpuSurface {
             entries: &terrain_texture_bgl_entries(),
         });
         let terrain_layers = crate::terrain_layers::TerrainLayerArrays::new(&device);
+        let terrain_layer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("terrain layer sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
 
         // Built as the mesh shader is, reflection layout included: the
         // terrain is shaded by the mesh shader's own lighting (`TERRAIN_WGSL`),
@@ -6979,6 +7008,7 @@ impl WgpuSurface {
             terrain_reflection_capture_pipeline,
             terrain_bgl,
             terrain_layers,
+            terrain_layer_sampler,
             terrain_layer_flags: std::collections::HashMap::new(),
             custom_pipelines: std::collections::HashMap::new(),
             custom_pipelines_msaa: std::collections::HashMap::new(),
@@ -9235,6 +9265,10 @@ impl WgpuSurface {
                         wgpu::BindGroupEntry {
                             binding: 5,
                             resource: wgpu::BindingResource::TextureView(&orms),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&self.terrain_layer_sampler),
                         },
                     ],
                 })

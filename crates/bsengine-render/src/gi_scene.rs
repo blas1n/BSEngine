@@ -58,7 +58,9 @@ pub struct StaticRow {
 /// `MeshRenderer` being the white copy the shadow pass draws -- bounced
 /// white, so the ground under a probe volume lit everything above it grey
 /// whatever it was painted. A layer the cache has no mean for (an image it
-/// did not upload) counts as white, as an untextured surface does.
+/// did not upload) counts as white, as an untextured surface does. This is
+/// the colour realtime GI falls back to where the chunk's mix has no layer
+/// ([`albedo_texture`]), and the one the offline bake always uses.
 ///
 /// Anything else is its material as the mesh shader draws it, averaged: the
 /// base colour times its texture's mean colour, and the emissive times its
@@ -67,7 +69,8 @@ pub struct StaticRow {
 /// every model whose colour was its texture bounced its factor alone: a
 /// glTF's is white by default, so a red brick wall lit the room grey, and
 /// an emissive map that is mostly black glowed over its whole surface.
-/// The tracers sample no texture, so the mean is what they get; the
+/// The mean is what a tracer gets where the texture has no layer
+/// ([`albedo_texture`]), and what the offline bake gets; the
 /// renderer's other multiplier, the vertex colour, is per triangle, so
 /// `world_triangles` multiplies it in (the mean of each triangle's three).
 fn surface_of(

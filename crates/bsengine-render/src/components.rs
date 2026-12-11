@@ -41,11 +41,13 @@ pub struct TerrainSplat {
     /// How much of the chunk each layer covers: its vertices' splat weights,
     /// each normalised to sum to 1 as the shader normalises each pixel's,
     /// then averaged ([`TerrainSplat::mean_weights_of`]). What realtime GI
-    /// bounces light off the chunk with -- the layers' mean colours mixed by
-    /// these (`gi_scene`) -- since its tracer samples no texture, and a
-    /// terrain's colour is nothing but textures: without it the chunk
-    /// bounced as white. Rewritten by the editor's paint brush along with
-    /// the weight texture.
+    /// bounces light off the chunk with where it cannot sample the chunk's
+    /// own mix (`gi_albedo` draws one; until its textures are on the GPU, or
+    /// past the array's layers, there is none) -- the layers' mean colours
+    /// mixed by these (`gi_scene`) -- and what the offline bake always
+    /// bounces: a terrain's colour is nothing but textures, and without it
+    /// the chunk bounced as white. Rewritten by the editor's paint brush
+    /// along with the weight texture.
     pub mean_weights: [f32; 4],
 }
 

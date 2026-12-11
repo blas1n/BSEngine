@@ -3192,10 +3192,11 @@ enum Behind {
     /// Grey, lit by the room's lamp, with a 256 x 256 texture of red and
     /// green squares this many texels on a side (`checker_texture`).
     Checker(u32),
-    /// The plain grey wall, with a 1 m square panel hung in front of it,
-    /// turned 70 degrees about the vertical so the mirror's rays meet it
-    /// aslant, wearing a red and green checker of squares this many texels
-    /// on a side.
+    /// The plain grey wall, with a panel 1 m wide and 2 m tall hung in
+    /// front of it, turned 70 degrees about the vertical so the mirror's
+    /// rays meet it aslant, wearing a red and green checker of squares this
+    /// many texels on a side. Two metres tall so the sliver it is in the
+    /// mirror is eight pixels of panel and not three (it was 1 m square).
     Slanted(u32),
 }
 
@@ -3284,7 +3285,7 @@ impl MirrorRoom {
         if let Behind::Slanted(cell) = behind {
             let turn = glam::Mat3::from_rotation_y(70f32.to_radians());
             let centre = Vec3::new(0.0, 1.5, 2.5);
-            let (u, v) = (turn * Vec3::NEG_X, Vec3::Y);
+            let (u, v) = (turn * Vec3::NEG_X, Vec3::Y * 2.0);
             let texture = checker_texture(&mut s, cell, [255, 0, 0], [0, 255, 0]);
             s.add_textured(
                 quad_corners(centre - (u + v) * 0.5, u, v),
@@ -4471,26 +4472,43 @@ fn a_mirror_shows_a_far_fine_texture_as_its_mean() {
 /// it: the panel, turned 70 degrees from the mirror's rays, takes each
 /// pixel's cone three times as far along it as a square-on wall would --
 /// up past level 6, where a texel is two by two of its 32-texel squares,
-/// and every pixel down the panel is the same mix of red and green. Taken
+/// and every pixel of the panel is the same mix of red and green. Taken
 /// as square on, the cone reads level 5 too, whole squares, and the pixels
 /// lean red or green by which squares they land on.
 ///
-/// Measured, x = 32, y = 30 to 34: `[140, 100, 0]` .. `[129, 91, 0]`, red
-/// over green 1.40 to 1.42; without the slant, 1.15 to 1.72; at level 0,
-/// `[0, 149, 0]` and `[177, 0, 0]`.
+/// The pixels read are every one that is the panel alone -- no blue, which
+/// every wall in the room has, red and green both lit -- wherever it is.
+/// Turned that far, the panel is a sliver in the mirror, about one pixel
+/// wide, and where its edges fall differs between runs: the first version
+/// of this test read a fixed column of five pixels from a 1 m square panel,
+/// and had the wall in the last two of them whenever it ran by itself (it
+/// passed in the suite, mostly). The panel is now 2 m tall, eight pixels.
+///
+/// Measured: eight pixels, `[146, 105, 0]` .. `[125, 87, 0]`, swing 0.036;
+/// without the slant, `[170, 78, 0]` beside `[71, 134, 0]`, swing 1.15.
 #[test]
 fn a_mirror_reads_a_slanted_texture_as_wide_as_its_footprint() {
     let mut room = MirrorRoom::new(Behind::Slanted(32), true, false);
     room.centre(Some(bsengine_core::RayTracedReflections::default()), false);
-    let column: Vec<[u8; 3]> = (30..35).map(|y| room.s.pixel(32, y)).collect();
-    let swing = red_green_swing(&column);
+    let frame = room
+        .s
+        .scene
+        .surface
+        .read_pixels()
+        .expect("offscreen readback");
+    let panel: Vec<[u8; 3]> = frame
+        .chunks_exact(4)
+        .map(|p| [p[0], p[1], p[2]])
+        .filter(|p| p[2] < 10 && p[0] > 40 && p[1] > 40)
+        .collect();
     assert!(
-        column.iter().all(|p| p[2] < 10 && p[0] > 40 && p[1] > 40),
-        "premise: the panel, not the grey wall around it (blue), is in these pixels: {column:?}"
+        panel.len() >= 3,
+        "premise: the panel, not the walls around it (blue), is in the mirror: {panel:?}"
     );
+    let swing = red_green_swing(&panel);
     assert!(
         swing < 0.1,
-        "red and green alike down the panel: {column:?} ({swing})"
+        "red and green alike all over the panel: {panel:?} ({swing})"
     );
 }
 

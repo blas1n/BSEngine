@@ -11,8 +11,10 @@
 
 mod common;
 
-use bsengine_core::{TextureCompression, TextureImportSettings};
-use common::{Harness, Pixels, Scene};
+use bsengine_core::{
+    AmbientOcclusion, Bloom, TextureCompression, TextureImportSettings, ToneMap, ToneMappingMode,
+};
+use common::{Harness, Light, Pixels, Scene};
 use glam::{Mat4, Vec3};
 
 /// A `size` x `size` texture of one colour, with `settings`.
@@ -344,4 +346,119 @@ fn a_chunks_weights_do_not_wrap_at_its_edge() {
         u32::from(edge[2]) * 5 < u32::from(edge[0]),
         "the left edge should be the left half's red alone, got {edge:?}"
     );
+}
+
+/// A two-texel map read as data (linear, as the terrain uploads normal and
+/// ORM maps): `left` and `right`, a texel each.
+fn data_map(h: &mut Harness, left: [u8; 4], right: [u8; 4]) -> u64 {
+    h.texture_with(
+        TextureImportSettings {
+            srgb: false,
+            mipmaps: false,
+            ..Default::default()
+        },
+        2,
+        1,
+        &[left, right].concat(),
+    )
+}
+
+/// The grey chunk of [`render`], all on layer 0 with `normals` and `orms`,
+/// lit only by a sun from +x, 45 degrees up, with nothing between the
+/// shading and the pixel.
+fn render_mapped(h: &mut Harness, normals: Option<u64>, orms: Option<u64>) -> Pixels {
+    let grey = h.two_colour_texture([150, 150, 150, 255], [150, 150, 150, 255]);
+    let weight = all_on(h, 0);
+    let cube = h.cube();
+    h.render(&Scene {
+        terrain: vec![bsengine_rhi_wgpu::TerrainDrawCall::new(
+            cube,
+            Mat4::from_scale(Vec3::new(20.0, 1.0, 20.0)),
+            [grey; 4],
+            weight,
+        )
+        .with_normals([normals, None, None, None])
+        .with_orms([orms, None, None, None])],
+        camera_pos: Vec3::new(0.0, 6.5, 0.01),
+        look_at: Vec3::new(0.0, 0.5, 0.0),
+        light: Light {
+            direction: -(Vec3::X + Vec3::Y).normalize(),
+            ambient: Vec3::ZERO,
+            ..Light::default()
+        },
+        bloom: Some(Bloom::default().disabled()),
+        ssao: Some(AmbientOcclusion::default().disabled()),
+        tone_map: Some(ToneMap::new(ToneMappingMode::None)),
+        ..Scene::default()
+    })
+}
+
+/// [`inner_runs`] of the centre row by brightness: each pixel brighter or
+/// not than halfway between the row's darkest and brightest.
+fn bright_runs(px: &Pixels) -> Vec<usize> {
+    let y = px.height / 2;
+    let luma: Vec<f32> = (0..px.width)
+        .map(|x| {
+            let p = px.at(x, y);
+            0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
+        })
+        .collect();
+    let lo = luma.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = luma.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        hi - lo > 20.0,
+        "premise: the map makes the ground brighter and darker, got {lo}..{hi}"
+    );
+    inner_runs(
+        &luma
+            .iter()
+            .map(|&l| l > (lo + hi) / 2.0)
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Every period of `runs` (a stripe and the next) one width, and enough of
+/// them to say so: what [`a_layer_repeats_every_two_metres_over_the_whole_terrain`]
+/// asserts of the colours.
+fn assert_repeats(runs: &[usize], what: &str) {
+    assert!(
+        runs.len() >= 6,
+        "{what}: expected stripes across the view, got runs {runs:?}"
+    );
+    let periods: Vec<usize> = runs.windows(2).map(|w| w[0] + w[1]).collect();
+    let (lo, hi) = (
+        *periods.iter().min().unwrap(),
+        *periods.iter().max().unwrap(),
+    );
+    assert!(
+        hi - lo <= 3,
+        "{what}: every period should be one tile wide, got runs {runs:?}"
+    );
+}
+
+/// The layers' normal maps repeat as their colours do: a map leaning toward
+/// +x in one texel and -x in the other stripes the ground lit from +x,
+/// bright and dark, every 2 m. Read through the clamping sampler they were
+/// one lean past 2 m and the other before it.
+#[test]
+fn a_layer_normal_map_repeats_with_its_colours() {
+    let mut h = Harness::new();
+    let lean = |x: f32| {
+        let n = Vec3::new(x, 0.0, 1.0).normalize();
+        let enc = |c: f32| ((c * 0.5 + 0.5) * 255.0).round() as u8;
+        [enc(n.x), enc(n.y), enc(n.z), 255]
+    };
+    let normals = data_map(&mut h, lean(0.6), lean(-0.6));
+    let px = render_mapped(&mut h, Some(normals), None);
+    assert_repeats(&bright_runs(&px), "normal map");
+}
+
+/// The layers' ORM maps, the same way: metallic in one texel and not in the
+/// other stripes the diffuse light the side sun gives.
+#[test]
+fn a_layer_orm_map_repeats_with_its_colours() {
+    let mut h = Harness::new();
+    let orms = data_map(&mut h, [255, 230, 0, 255], [255, 230, 255, 255]);
+    let px = render_mapped(&mut h, None, Some(orms));
+    assert_repeats(&bright_runs(&px), "ORM map");
 }

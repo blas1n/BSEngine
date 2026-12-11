@@ -959,11 +959,45 @@ pub struct GiStatic {
 /// sampled at all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GiTexture {
-    /// The texture in the `GpuTextureRegistry`.
-    pub id: u64,
+    /// What the layer is drawn from.
+    pub source: GiAlbedoSource,
     /// What the texel is multiplied by: the material's base colour, without
     /// the texture's mean that the renderer's `albedo` carries.
     pub albedo: Vec3,
+}
+
+impl GiTexture {
+    /// A material's albedo texture, `id` in the `GpuTextureRegistry`, times
+    /// `albedo`.
+    pub fn texture(id: u64, albedo: Vec3) -> Self {
+        Self {
+            source: GiAlbedoSource::Texture(id),
+            albedo,
+        }
+    }
+}
+
+/// What a renderer's layer of [`crate::gi_albedo`] is drawn from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GiAlbedoSource {
+    /// A texture in the `GpuTextureRegistry`, read through the renderer's
+    /// uvs: a material's albedo texture.
+    Texture(u64),
+    /// A terrain chunk's four layers mixed by its splat weights, as the
+    /// terrain shader mixes them: the chunk drawn into its own uvs once
+    /// (`gi_albedo`), so its layer is read through the uvs like any other.
+    Splat(GiSplat),
+}
+
+/// A terrain chunk's surface, for [`GiAlbedoSource::Splat`]: what
+/// `TerrainDrawCall` draws its colour from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GiSplat {
+    /// The splat weights, one channel per layer, read at the chunk's uvs.
+    pub weight: u64,
+    /// The four layers' colours, read at the world position over
+    /// `TILE_SIZE`, as the terrain shader reads them.
+    pub layers: [u64; 4],
 }
 
 /// A layer as `GiInstance::albedo.w` holds it: its value as a float, -1
@@ -2256,26 +2290,40 @@ impl RealtimeGi {
     ) -> Result<bool, usize> {
         // Each renderer's albedo texture, a layer of the array if it can
         // have one; where it has, its triangles carry the factor the texel
-        // is multiplied by, and where not, its mean colour as before.
-        let wanted: Vec<u64> = input
+        // is multiplied by, and where not, its mean colour as before. A
+        // terrain chunk's layer is drawn from its mesh where it is now, so
+        // what it wants names both.
+        let want = |texture: &Option<GiTexture>, mesh_id: u64, model: Mat4| {
+            texture.map(|t| crate::gi_albedo::Want::new(t.source, mesh_id, model))
+        };
+        let wanted: Vec<crate::gi_albedo::Want> = input
             .statics
             .iter()
-            .filter_map(|s| s.texture)
-            .chain(input.dynamics.iter().filter_map(|d| d.texture))
-            .map(|t| t.id)
+            .filter_map(|s| want(&s.texture, s.mesh_id, s.model))
+            .chain(
+                input
+                    .dynamics
+                    .iter()
+                    .filter_map(|d| want(&d.texture, d.mesh_id, d.model)),
+            )
             .collect();
-        let assigned = self.albedo.update(device, queue, textures, &wanted);
-        let resolve = |albedo: Vec3, texture: Option<GiTexture>| match texture
-            .and_then(|t| Some((t.albedo, *assigned.get(&t.id)?)))
-        {
-            Some((factor, layer)) => (factor, layer),
-            None => (albedo, bsengine_bake::NO_TEXTURE),
-        };
+        let assigned = self
+            .albedo
+            .update(device, queue, textures, registry, &wanted);
+        let resolve =
+            |albedo: Vec3, texture: Option<GiTexture>, mesh_id: u64, model: Mat4| match texture
+                .and_then(|t| {
+                    let key = crate::gi_albedo::Want::new(t.source, mesh_id, model).key();
+                    Some((t.albedo, *assigned.get(&key)?))
+                }) {
+                Some((factor, layer)) => (factor, layer),
+                None => (albedo, bsengine_bake::NO_TEXTURE),
+            };
         let (statics, static_layers): (Vec<GiStatic>, Vec<u32>) = input
             .statics
             .iter()
             .map(|s| {
-                let (albedo, layer) = resolve(s.albedo, s.texture);
+                let (albedo, layer) = resolve(s.albedo, s.texture, s.mesh_id, s.model);
                 (GiStatic { albedo, ..*s }, layer)
             })
             .unzip();
@@ -2283,7 +2331,7 @@ impl RealtimeGi {
             .dynamics
             .iter()
             .map(|d| {
-                let (albedo, layer) = resolve(d.albedo, d.texture);
+                let (albedo, layer) = resolve(d.albedo, d.texture, d.mesh_id, d.model);
                 (GiDynamic { albedo, ..*d }, layer)
             })
             .unzip();

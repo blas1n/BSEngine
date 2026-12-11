@@ -343,10 +343,9 @@ impl GiScene {
             model: Mat4::IDENTITY,
             albedo: mean,
             emissive: Vec3::ZERO,
-            texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
-                id: texture,
-                albedo: factor,
-            }),
+            texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture::texture(
+                texture, factor,
+            )),
         });
     }
 
@@ -3193,10 +3192,11 @@ enum Behind {
     /// Grey, lit by the room's lamp, with a 256 x 256 texture of red and
     /// green squares this many texels on a side (`checker_texture`).
     Checker(u32),
-    /// The plain grey wall, with a 1 m square panel hung in front of it,
-    /// turned 70 degrees about the vertical so the mirror's rays meet it
-    /// aslant, wearing a red and green checker of squares this many texels
-    /// on a side.
+    /// The plain grey wall, with a panel 1 m wide and 2 m tall hung in
+    /// front of it, turned 70 degrees about the vertical so the mirror's
+    /// rays meet it aslant, wearing a red and green checker of squares this
+    /// many texels on a side. Two metres tall so the sliver it is in the
+    /// mirror is eight pixels of panel and not three (it was 1 m square).
     Slanted(u32),
 }
 
@@ -3285,7 +3285,7 @@ impl MirrorRoom {
         if let Behind::Slanted(cell) = behind {
             let turn = glam::Mat3::from_rotation_y(70f32.to_radians());
             let centre = Vec3::new(0.0, 1.5, 2.5);
-            let (u, v) = (turn * Vec3::NEG_X, Vec3::Y);
+            let (u, v) = (turn * Vec3::NEG_X, Vec3::Y * 2.0);
             let texture = checker_texture(&mut s, cell, [255, 0, 0], [0, 255, 0]);
             s.add_textured(
                 quad_corners(centre - (u + v) * 0.5, u, v),
@@ -4090,10 +4090,9 @@ impl GiScene {
                 model,
                 albedo: mean,
                 emissive: Vec3::ZERO,
-                texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
-                    id: texture,
-                    albedo: factor,
-                }),
+                texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture::texture(
+                    texture, factor,
+                )),
             });
     }
 
@@ -4251,10 +4250,9 @@ fn a_texture_with_no_layer_bounces_the_renderers_mean() {
 
     // Now it arrives: nothing about the renderer changes but its texture.
     let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
-    s.statics[0].texture = Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
-        id: red,
-        albedo: grey,
-    });
+    s.statics[0].texture = Some(bsengine_rhi_wgpu::realtime_gi::GiTexture::texture(
+        red, grey,
+    ));
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 6);
     let now = s.irradiance(0, Vec3::NEG_Y);
@@ -4474,26 +4472,45 @@ fn a_mirror_shows_a_far_fine_texture_as_its_mean() {
 /// it: the panel, turned 70 degrees from the mirror's rays, takes each
 /// pixel's cone three times as far along it as a square-on wall would --
 /// up past level 6, where a texel is two by two of its 32-texel squares,
-/// and every pixel down the panel is the same mix of red and green. Taken
+/// and every pixel of the panel is the same mix of red and green. Taken
 /// as square on, the cone reads level 5 too, whole squares, and the pixels
 /// lean red or green by which squares they land on.
 ///
-/// Measured, x = 32, y = 30 to 34: `[140, 100, 0]` .. `[129, 91, 0]`, red
-/// over green 1.40 to 1.42; without the slant, 1.15 to 1.72; at level 0,
-/// `[0, 149, 0]` and `[177, 0, 0]`.
+/// The pixels read are every one that is the panel alone -- no blue, which
+/// every wall in the room has, red and green both lit -- wherever it is.
+/// Turned that far, the panel is a sliver in the mirror, about one pixel
+/// wide, and where its edges fall differs between runs: the first version
+/// of this test read a fixed column of five pixels from a 1 m square panel,
+/// and had the wall in the last two of them whenever it ran by itself (it
+/// passed in the suite, mostly). The panel is now 2 m tall, eight pixels.
+///
+/// Measured: eight pixels, `[146, 105, 0]` .. `[125, 87, 0]`, swing 0.036;
+/// without the slant, `[170, 78, 0]` beside `[71, 134, 0]`, swing 1.15.
 #[test]
 fn a_mirror_reads_a_slanted_texture_as_wide_as_its_footprint() {
     let mut room = MirrorRoom::new(Behind::Slanted(32), true, false);
     room.centre(Some(bsengine_core::RayTracedReflections::default()), false);
-    let column: Vec<[u8; 3]> = (30..35).map(|y| room.s.pixel(32, y)).collect();
-    let swing = red_green_swing(&column);
+    let frame = room
+        .s
+        .scene
+        .surface
+        .read_pixels()
+        .expect("offscreen readback");
+    let panel: Vec<[u8; 3]> = frame
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| [p[0], p[1], p[2]])
+        .filter(|p| p[2] < 10 && p[0] > 40 && p[1] > 40)
+        .collect();
     assert!(
-        column.iter().all(|p| p[2] < 10 && p[0] > 40 && p[1] > 40),
-        "premise: the panel, not the grey wall around it (blue), is in these pixels: {column:?}"
+        panel.len() >= 3,
+        "premise: the panel, not the walls around it (blue), is in the mirror: {panel:?}"
     );
+    let swing = red_green_swing(&panel);
     assert!(
         swing < 0.1,
-        "red and green alike down the panel: {column:?} ({swing})"
+        "red and green alike all over the panel: {panel:?} ({swing})"
     );
 }
 
@@ -4517,5 +4534,292 @@ fn a_mirror_keeps_a_seam_as_sharp_as_its_pixels() {
     assert!(
         green[0] < 15 && red[1] < 10,
         "no red two pixels left of it, no green two right: {row:?}"
+    );
+}
+
+/// A 64 x 64 texture of `left` for u < 0.5 and `right` past it, read as
+/// data (linear), as the terrain uploads a chunk's weights.
+fn halves_weights(s: &mut GiScene, left: [u8; 4], right: [u8; 4]) -> u64 {
+    split_weights(s, false, left, right)
+}
+
+/// [`halves_weights`], split at u = 0.5 or, `along_v`, at v = 0.5: `first`
+/// below it, `second` past it.
+fn split_weights(s: &mut GiScene, along_v: bool, first: [u8; 4], second: [u8; 4]) -> u64 {
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| {
+            let t = if along_v { i / 64 } else { i % 64 };
+            if t < 32 {
+                first
+            } else {
+                second
+            }
+        })
+        .collect();
+    s.scene.textures.load_with(
+        64,
+        64,
+        &rgba,
+        bsengine_core::TextureImportSettings {
+            srgb: false,
+            ..Default::default()
+        },
+    )
+}
+
+impl GiScene {
+    /// A terrain chunk: a quad with `corners` in its own space, placed by
+    /// `model`, coloured by `layers` mixed by `weight` as the terrain shader
+    /// mixes them; `mean` is what it bounces without a layer.
+    fn add_chunk(
+        &mut self,
+        corners: [Vec3; 4],
+        model: Mat4,
+        weight: u64,
+        layers: [u64; 4],
+        mean: Vec3,
+    ) {
+        let mesh_id = self.scene.push_quad_uv(corners);
+        self.dynamics
+            .push(bsengine_rhi_wgpu::realtime_gi::GiDynamic {
+                mesh_id,
+                model,
+                albedo: mean,
+                emissive: Vec3::ZERO,
+                texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture {
+                    source: bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Splat(
+                        bsengine_rhi_wgpu::realtime_gi::GiSplat { weight, layers },
+                    ),
+                    albedo: Vec3::ONE,
+                }),
+            });
+    }
+}
+
+/// A terrain chunk bounces the layer its weights put where each ray lands:
+/// weights all on a red layer for x < 0 and all on a green one past it
+/// light the probe over each half with that half's colour. Before, a chunk
+/// bounced its layers' means mixed by its mean weights -- one colour, the
+/// yellow given here as `mean`, under both probes.
+///
+/// Moving: the chunk built 50 units off along -x and placed back by its
+/// model, so its layer is found through the mesh-space ray, as any moving
+/// renderer's.
+///
+/// And split along v as well as u: the floor's v runs along -z, so red for
+/// v < 0.5 is red for z > 0, under the probe at z = +1. Drawn upside down
+/// into its layer -- v the wrong way -- the chunk would be green there;
+/// split along u alone, that cannot be seen.
+#[test]
+fn a_terrain_chunk_bounces_the_layer_its_weights_put_where_each_ray_lands() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mean = Vec3::new(0.5, 0.5, 0.0);
+    for (moving, along_v) in [(false, false), (true, false), (false, true)] {
+        let mut s = GiScene::sun_overhead(sun, sky);
+        let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+        let green = halves_texture(&mut s, [0, 255, 0], [0, 255, 0]);
+        let weight = split_weights(&mut s, along_v, [255, 0, 0, 0], [0, 255, 0, 0]);
+        let off = if moving {
+            Vec3::new(-50.0, 0.0, 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        s.add_chunk(
+            floor_quad().map(|p| p + off),
+            Mat4::from_translation(-off),
+            weight,
+            [red, green, red, red],
+            mean,
+        );
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        let stats = s.scene.surface.gi_albedo_stats();
+        assert_eq!(stats.splats_drawn, 1, "premise: the chunk's mix drawn once");
+        // Probes 0 and 1 are at x = -1 and +1 (z = -1); probe 4 at z = +1.
+        let (red_at, green_at) = if along_v { (4, 0) } else { (0, 1) };
+        let (red, green) = (
+            s.irradiance(red_at, Vec3::NEG_Y),
+            s.irradiance(green_at, Vec3::NEG_Y),
+        );
+        assert!(
+            red.x > 3.0 * red.y && green.y > 3.0 * green.x,
+            "moving: {moving}, along v: {along_v}: red under probe {red_at}, \
+             green under probe {green_at}: {red}, {green}"
+        );
+    }
+}
+
+/// A chunk's layers are read where it is in the world, every `TILE_SIZE`
+/// (2 m), as the terrain shader reads them: a layer of a red half and a
+/// green half is a red metre and a green metre, over and over. Probes a
+/// hand's breadth over the middle of a red metre (x = 0.5) and a green one
+/// (x = 1.5) each see their own.
+///
+/// Moving: the chunk built 51 units off along -x and placed back by its
+/// model. An odd number of metres: read at the mesh's own position the
+/// stripes would be the other way round under each probe.
+#[test]
+fn a_terrain_chunks_layers_repeat_where_it_is_in_the_world() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mean = Vec3::new(0.5, 0.5, 0.0);
+    let volume = ProbeVolumeParams {
+        origin: Vec3::new(0.5, 0.1, 0.5),
+        extent: Vec3::splat(1.0),
+        resolution: [2, 2, 2],
+    };
+    for moving in [false, true] {
+        let mut s = GiScene::sun_overhead(sun, sky);
+        let stripes = halves_texture(&mut s, [255, 0, 0], [0, 255, 0]);
+        let weight = halves_weights(&mut s, [255, 0, 0, 0], [255, 0, 0, 0]);
+        let off = if moving {
+            Vec3::new(-51.0, 0.0, 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        s.add_chunk(
+            floor_quad().map(|p| p + off),
+            Mat4::from_translation(-off),
+            weight,
+            [stripes; 4],
+            mean,
+        );
+        let input = s.input(volume, 0.0, 1 << 20);
+        s.run(&input, 6);
+        let (red, green) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+        assert!(
+            red.x > 2.0 * red.y && green.y > 2.0 * green.x,
+            "moving: {moving}: the red metre under x = 0.5, the green under x = 1.5: \
+             {red}, {green}"
+        );
+    }
+}
+
+/// The editor's brush replaces a chunk's weights: its mix is drawn again
+/// and the probes see the new paint. Weights all on red, then all on green.
+#[test]
+fn a_terrain_chunk_repainted_is_drawn_again() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+    let green = halves_texture(&mut s, [0, 255, 0], [0, 255, 0]);
+    let weight = halves_weights(&mut s, [255, 0, 0, 0], [255, 0, 0, 0]);
+    s.add_chunk(
+        floor_quad(),
+        Mat4::IDENTITY,
+        weight,
+        [red, green, red, red],
+        Vec3::new(0.5, 0.5, 0.0),
+    );
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let before = s.irradiance(0, Vec3::NEG_Y);
+    assert!(before.x > 3.0 * before.y, "premise: red first: {before}");
+    let drawn = s.scene.surface.gi_albedo_stats().splats_drawn;
+
+    let all_green: Vec<u8> = (0..64 * 64).flat_map(|_| [0, 255, 0, 0]).collect();
+    assert!(s.scene.textures.replace(weight, 64, 64, &all_green));
+    s.run(&input, 6);
+    let after = s.irradiance(0, Vec3::NEG_Y);
+    assert_eq!(
+        s.scene.surface.gi_albedo_stats().splats_drawn,
+        drawn + 1,
+        "the new weights draw the mix once more"
+    );
+    assert!(after.y > 3.0 * after.x, "green now: {after}");
+}
+
+/// Material textures are given layers before terrain chunks: a chunk's mix
+/// is its own, where a material's texture is usually shared, and a terrain
+/// of many chunks would otherwise take the whole array from the materials.
+/// Sixty-four chunks, far off, fill it; a textured floor that comes after
+/// them in the list still bounces its texture's red, not its blue mean.
+#[test]
+fn material_textures_get_layers_before_terrain_chunks() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let grey = halves_texture(&mut s, [128, 128, 128], [128, 128, 128]);
+    let weight = halves_weights(&mut s, [255, 0, 0, 0], [255, 0, 0, 0]);
+    for i in 0..64 {
+        // Each in a place of its own, so each is a mix of its own.
+        let at = Vec3::new(1000.0 + 10.0 * i as f32, 0.0, 0.0);
+        s.add_chunk(
+            quad_corners(Vec3::ZERO, Vec3::X, Vec3::NEG_Z),
+            Mat4::from_translation(at),
+            weight,
+            [grey; 4],
+            Vec3::splat(0.5),
+        );
+    }
+    let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+    s.add_dynamic_textured(
+        floor_quad(),
+        Mat4::IDENTITY,
+        Vec3::ONE,
+        red,
+        Vec3::new(0.0, 0.0, 0.5),
+    );
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let stats = s.scene.surface.gi_albedo_stats();
+    assert_eq!(
+        stats.live,
+        bsengine_rhi_wgpu::gi_albedo::MAX_GI_ALBEDO_LAYERS,
+        "premise: the array is full"
+    );
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        below.x > 3.0 * below.z,
+        "the floor's texture has a layer: red, not the blue mean: {below}"
+    );
+}
+
+/// A chunk's weights are read clamped, as the terrain reads them: at its
+/// edge they are the edge texel's, not a blend with the far side's. Two
+/// weight texels -- the left one all on a red layer, the right all on a
+/// green one -- and a probe a metre in from the chunk's left edge. Read
+/// repeating, the quarter of the chunk by each edge is a blend with the
+/// other texel, half green at the edge itself.
+///
+/// Measured: at the edge `[1.07, 0.03, 0.01]`, in the middle
+/// `[0.60, 0.55, 0.00]`; read repeating, the edge is `[0.58, 0.53, 0.01]`.
+#[test]
+fn a_terrain_chunks_weights_do_not_wrap_at_its_edge() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+    let green = halves_texture(&mut s, [0, 255, 0], [0, 255, 0]);
+    let weight = s.scene.textures.load_with(
+        2,
+        1,
+        &[255, 0, 0, 0, 0, 255, 0, 0],
+        bsengine_core::TextureImportSettings {
+            srgb: false,
+            ..Default::default()
+        },
+    );
+    s.add_chunk(
+        floor_quad(),
+        Mat4::IDENTITY,
+        weight,
+        [red, green, red, red],
+        Vec3::new(0.5, 0.5, 0.0),
+    );
+    // The floor runs from x = -50; probe 0 is at x = -49, probe 1 at -1,
+    // where the two texels meet.
+    let volume = ProbeVolumeParams {
+        origin: Vec3::new(-49.0, 0.5, -1.0),
+        extent: Vec3::new(48.0, 2.0, 2.0),
+        resolution: [2, 2, 2],
+    };
+    let input = s.input(volume, 0.0, 1 << 20);
+    s.run(&input, 6);
+    let (edge, middle) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+    assert!(
+        middle.y > 0.5 * middle.x,
+        "premise: the right texel's green reaches the middle: {middle}"
+    );
+    assert!(
+        edge.y < 0.4 * edge.x,
+        "the edge is the left texel's red, with the sky's grey: {edge}"
     );
 }

@@ -19,6 +19,7 @@ use bsengine_core::{
     DirectionalLight, ExcludeFromGi, GlobalTransform, LightBakeMode, LightmapStatic, Material,
     PointLight, RectLight, SkyboxPath, SpotLight, Transform, Visible,
 };
+use bsengine_rhi_wgpu::realtime_gi::{GiAlbedoSource, GiSplat};
 use glam::{Mat3, Mat4, Vec3};
 
 use crate::components::TerrainSplat;
@@ -41,9 +42,10 @@ pub struct StaticRow {
     pub emissive: Vec3,
     /// `LightmapStatic::resolution_scale`, for the bake's packing.
     pub resolution_scale: f32,
-    /// The albedo texture and the base colour it is multiplied by
-    /// ([`surface_of`]), for a tracer that samples it where a ray lands.
-    pub texture: Option<(u64, Vec3)>,
+    /// What a tracer samples where a ray lands -- the albedo texture, or a
+    /// terrain chunk's layers mixed -- and the colour it is multiplied by
+    /// ([`albedo_texture`]).
+    pub texture: Option<(GiAlbedoSource, Vec3)>,
 }
 
 /// What GI bounces light off an entity with, `(albedo, emissive)`.
@@ -98,17 +100,29 @@ fn surface_of(
     )
 }
 
-/// The albedo texture a tracer samples where a ray meets the renderer, and
-/// the base colour it multiplies -- [`surface_of`]'s albedo without the
-/// texture's mean, which stands in where the texture cannot be sampled. A
-/// terrain chunk has none: its colour is its layers mixed by its splat
-/// weights, which one texture does not hold.
-fn albedo_texture(mat: Option<&Material>, splat: Option<&TerrainSplat>) -> Option<(u64, Vec3)> {
-    if splat.is_some() {
-        return None;
+/// What a tracer samples where a ray meets the renderer, and what it
+/// multiplies -- [`surface_of`]'s albedo without the texture's mean, which
+/// stands in where the texture cannot be sampled: a material's albedo
+/// texture and its base colour, or a terrain chunk's layers mixed by its
+/// splat weights ([`GiAlbedoSource::Splat`], drawn into the chunk's uvs as
+/// the terrain draws them) and white, the terrain's base and vertex colour.
+/// Before the chunk's mix was drawn, a chunk had none, and bounced one
+/// colour for the whole of it: its layers' means mixed by its mean weights.
+fn albedo_texture(
+    mat: Option<&Material>,
+    splat: Option<&TerrainSplat>,
+) -> Option<(GiAlbedoSource, Vec3)> {
+    if let Some(splat) = splat {
+        return Some((
+            GiAlbedoSource::Splat(GiSplat {
+                weight: splat.weight_texture_id,
+                layers: splat.layer_texture_ids,
+            }),
+            Vec3::ONE,
+        ));
     }
     let m = mat?;
-    Some((m.texture_id?, *m.base_color))
+    Some((GiAlbedoSource::Texture(m.texture_id?), *m.base_color))
 }
 
 /// Every [`LightmapStatic`] entity with a mesh, in entity order.
@@ -189,7 +203,7 @@ pub struct DynamicRow {
     /// As [`StaticRow::emissive`].
     pub emissive: Vec3,
     /// As [`StaticRow::texture`].
-    pub texture: Option<(u64, Vec3)>,
+    pub texture: Option<(GiAlbedoSource, Vec3)>,
 }
 
 /// Every other renderer realtime GI traces, in entity order: each one with a
@@ -444,9 +458,9 @@ mod tests {
     /// What a tracer samples reaches both kinds of row: a textured
     /// material's texture with its base colour alone -- the mean that the
     /// row's `albedo` carries is what stands in without a layer, and
-    /// multiplying it in again would darken every textured hit -- and
-    /// nothing for an untextured material, no material, or a terrain chunk
-    /// (its colour is four layers mixed, which one texture does not hold).
+    /// multiplying it in again would darken every textured hit -- nothing
+    /// for an untextured material or no material, and a terrain chunk's
+    /// weights and layers, whatever material it has, times white.
     #[test]
     fn a_rows_albedo_texture_is_its_materials_with_the_base_colour() {
         let mut world = World::new();
@@ -467,10 +481,12 @@ mod tests {
             layer_orm_texture_ids: [None; 4],
             mean_weights: [0.25; 4],
         };
-        let renderer = || (crate::MeshRenderer { mesh_id: 1 }, Transform::default());
+        // A mesh each, which is how a dynamic row -- it carries no entity --
+        // is told apart: the world's order is not the order of spawning.
+        let renderer = |mesh_id| (crate::MeshRenderer { mesh_id }, Transform::default());
         for statik in [true, false] {
-            let spawn = |world: &mut World, mat: Option<Material>, terrain: bool| {
-                let mut e = world.spawn(renderer());
+            let spawn = |world: &mut World, mat: Option<Material>, terrain: bool, mesh: u64| {
+                let mut e = world.spawn(renderer(mesh));
                 if statik {
                     e.insert(LightmapStatic::default());
                 }
@@ -482,29 +498,39 @@ mod tests {
                 }
                 e.id()
             };
-            let a = spawn(&mut world, Some(textured.clone()), false);
-            let b = spawn(&mut world, Some(plain.clone()), false);
-            let c = spawn(&mut world, None, false);
-            let d = spawn(&mut world, Some(textured.clone()), true);
-            let rows: Vec<(Entity, Option<(u64, Vec3)>)> = if statik {
+            let a = spawn(&mut world, Some(textured.clone()), false, 1);
+            let b = spawn(&mut world, Some(plain.clone()), false, 2);
+            let c = spawn(&mut world, None, false, 3);
+            let d = spawn(&mut world, Some(textured.clone()), true, 4);
+            let rows: Vec<(Entity, Option<(GiAlbedoSource, Vec3)>)> = if statik {
                 static_rows(&mut world)
                     .into_iter()
                     .map(|r| (r.entity, r.texture))
                     .collect()
             } else {
-                // Dynamic rows carry no entity: the order is the world's.
                 let ids = [a, b, c, d];
                 dynamic_rows(&mut world)
                     .into_iter()
-                    .zip(ids)
-                    .map(|(r, e)| (e, r.texture))
+                    .map(|r| (ids[r.mesh_id as usize - 1], r.texture))
                     .collect()
             };
             let of = |e: Entity| rows.iter().find(|(x, _)| *x == e).map(|(_, t)| *t);
-            assert_eq!(of(a), Some(Some((5, base))), "static: {statik}");
+            assert_eq!(
+                of(a),
+                Some(Some((GiAlbedoSource::Texture(5), base))),
+                "static: {statik}"
+            );
             assert_eq!(of(b), Some(None), "static: {statik}");
             assert_eq!(of(c), Some(None), "static: {statik}");
-            assert_eq!(of(d), Some(None), "static: {statik}");
+            let chunk = GiSplat {
+                weight: splat.weight_texture_id,
+                layers: splat.layer_texture_ids,
+            };
+            assert_eq!(
+                of(d),
+                Some(Some((GiAlbedoSource::Splat(chunk), Vec3::ONE))),
+                "static: {statik}"
+            );
             for e in [a, b, c, d] {
                 world.despawn(e);
             }

@@ -1164,6 +1164,12 @@ fn surface(in: VertOut) -> Surface {
 "#
 );
 
+/// World units one terrain layer texture spans, the `TILE_SIZE` of
+/// `terrain_surface_wgsl!`: realtime GI draws a chunk's layers with it too
+/// (`gi_albedo`), and `the_terrain_tile_size_is_the_shaders` holds the two
+/// to one value.
+pub(crate) const TERRAIN_TILE_SIZE: f32 = 2.0;
+
 /// The terrain's `surface`: its group 3 (the layer arrays, the weights and
 /// their flags) and the layers blended into one `Surface`. A macro so the
 /// opaque pass ([`TERRAIN_WGSL`]) and the probe captures
@@ -13262,6 +13268,19 @@ mod tests {
         let (device, _queue) = pollster::block_on(WgpuSurface::headless_device_for_testing());
         let _instanced = WgpuSurface::compile_shader(&device, &shadow_wgsl(true));
         let _per_object = WgpuSurface::compile_shader(&device, &shadow_wgsl(false));
+    }
+
+    /// The terrain shader's tile is [`TERRAIN_TILE_SIZE`], which GI's copy of
+    /// a chunk is drawn with: two values, a chunk's GI colour would repeat
+    /// at another size than the ground's.
+    #[test]
+    fn the_terrain_tile_size_is_the_shaders() {
+        let line = format!("const TILE_SIZE: f32 = {TERRAIN_TILE_SIZE:?};");
+        assert!(TERRAIN_WGSL.contains(&line), "TERRAIN_WGSL lacks `{line}`");
+        assert!(
+            TERRAIN_CAPTURE_WGSL.contains(&line),
+            "TERRAIN_CAPTURE_WGSL lacks `{line}`"
+        );
     }
 
     /// Every pipeline built on group 2 stays within WebGPU's 16 sampled

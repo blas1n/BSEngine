@@ -4497,7 +4497,9 @@ fn a_mirror_reads_a_slanted_texture_as_wide_as_its_footprint() {
         .read_pixels()
         .expect("offscreen readback");
     let panel: Vec<[u8; 3]> = frame
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| [p[0], p[1], p[2]])
         .filter(|p| p[2] < 10 && p[0] > 40 && p[1] > 40)
         .collect();

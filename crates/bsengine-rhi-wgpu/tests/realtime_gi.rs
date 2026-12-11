@@ -4538,8 +4538,21 @@ fn a_mirror_keeps_a_seam_as_sharp_as_its_pixels() {
 /// A 64 x 64 texture of `left` for u < 0.5 and `right` past it, read as
 /// data (linear), as the terrain uploads a chunk's weights.
 fn halves_weights(s: &mut GiScene, left: [u8; 4], right: [u8; 4]) -> u64 {
+    split_weights(s, false, left, right)
+}
+
+/// [`halves_weights`], split at u = 0.5 or, `along_v`, at v = 0.5: `first`
+/// below it, `second` past it.
+fn split_weights(s: &mut GiScene, along_v: bool, first: [u8; 4], second: [u8; 4]) -> u64 {
     let rgba: Vec<u8> = (0..64 * 64)
-        .flat_map(|i| if i % 64 < 32 { left } else { right })
+        .flat_map(|i| {
+            let t = if along_v { i / 64 } else { i % 64 };
+            if t < 32 {
+                first
+            } else {
+                second
+            }
+        })
         .collect();
     s.scene.textures.load_with(
         64,
@@ -4590,15 +4603,20 @@ impl GiScene {
 /// Moving: the chunk built 50 units off along -x and placed back by its
 /// model, so its layer is found through the mesh-space ray, as any moving
 /// renderer's.
+///
+/// And split along v as well as u: the floor's v runs along -z, so red for
+/// v < 0.5 is red for z > 0, under the probe at z = +1. Drawn upside down
+/// into its layer -- v the wrong way -- the chunk would be green there;
+/// split along u alone, that cannot be seen.
 #[test]
 fn a_terrain_chunk_bounces_the_layer_its_weights_put_where_each_ray_lands() {
     let (sky, sun) = (0.2f32, 3.0f32);
     let mean = Vec3::new(0.5, 0.5, 0.0);
-    for moving in [false, true] {
+    for (moving, along_v) in [(false, false), (true, false), (false, true)] {
         let mut s = GiScene::sun_overhead(sun, sky);
         let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
         let green = halves_texture(&mut s, [0, 255, 0], [0, 255, 0]);
-        let weight = halves_weights(&mut s, [255, 0, 0, 0], [0, 255, 0, 0]);
+        let weight = split_weights(&mut s, along_v, [255, 0, 0, 0], [0, 255, 0, 0]);
         let off = if moving {
             Vec3::new(-50.0, 0.0, 0.0)
         } else {
@@ -4615,10 +4633,16 @@ fn a_terrain_chunk_bounces_the_layer_its_weights_put_where_each_ray_lands() {
         s.run(&input, 6);
         let stats = s.scene.surface.gi_albedo_stats();
         assert_eq!(stats.splats_drawn, 1, "premise: the chunk's mix drawn once");
-        let (left, right) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+        // Probes 0 and 1 are at x = -1 and +1 (z = -1); probe 4 at z = +1.
+        let (red_at, green_at) = if along_v { (4, 0) } else { (0, 1) };
+        let (red, green) = (
+            s.irradiance(red_at, Vec3::NEG_Y),
+            s.irradiance(green_at, Vec3::NEG_Y),
+        );
         assert!(
-            left.x > 3.0 * left.y && right.y > 3.0 * right.x,
-            "moving: {moving}: red under the left probe, green under the right: {left}, {right}"
+            red.x > 3.0 * red.y && green.y > 3.0 * green.x,
+            "moving: {moving}, along v: {along_v}: red under probe {red_at}, \
+             green under probe {green_at}: {red}, {green}"
         );
     }
 }
@@ -4700,4 +4724,49 @@ fn a_terrain_chunk_repainted_is_drawn_again() {
         "the new weights draw the mix once more"
     );
     assert!(after.y > 3.0 * after.x, "green now: {after}");
+}
+
+/// Material textures are given layers before terrain chunks: a chunk's mix
+/// is its own, where a material's texture is usually shared, and a terrain
+/// of many chunks would otherwise take the whole array from the materials.
+/// Sixty-four chunks, far off, fill it; a textured floor that comes after
+/// them in the list still bounces its texture's red, not its blue mean.
+#[test]
+fn material_textures_get_layers_before_terrain_chunks() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let grey = halves_texture(&mut s, [128, 128, 128], [128, 128, 128]);
+    let weight = halves_weights(&mut s, [255, 0, 0, 0], [255, 0, 0, 0]);
+    for i in 0..64 {
+        // Each in a place of its own, so each is a mix of its own.
+        let at = Vec3::new(1000.0 + 10.0 * i as f32, 0.0, 0.0);
+        s.add_chunk(
+            quad_corners(Vec3::ZERO, Vec3::X, Vec3::NEG_Z),
+            Mat4::from_translation(at),
+            weight,
+            [grey; 4],
+            Vec3::splat(0.5),
+        );
+    }
+    let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+    s.add_dynamic_textured(
+        floor_quad(),
+        Mat4::IDENTITY,
+        Vec3::ONE,
+        red,
+        Vec3::new(0.0, 0.0, 0.5),
+    );
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let stats = s.scene.surface.gi_albedo_stats();
+    assert_eq!(
+        stats.live,
+        bsengine_rhi_wgpu::gi_albedo::MAX_GI_ALBEDO_LAYERS,
+        "premise: the array is full"
+    );
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        below.x > 3.0 * below.z,
+        "the floor's texture has a layer: red, not the blue mean: {below}"
+    );
 }

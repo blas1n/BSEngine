@@ -4770,3 +4770,54 @@ fn material_textures_get_layers_before_terrain_chunks() {
         "the floor's texture has a layer: red, not the blue mean: {below}"
     );
 }
+
+/// A chunk's weights are read clamped, as the terrain reads them: at its
+/// edge they are the edge texel's, not a blend with the far side's. Two
+/// weight texels -- the left one all on a red layer, the right all on a
+/// green one -- and a probe a metre in from the chunk's left edge. Read
+/// repeating, the quarter of the chunk by each edge is a blend with the
+/// other texel, half green at the edge itself.
+///
+/// Measured: at the edge `[1.07, 0.03, 0.01]`, in the middle
+/// `[0.60, 0.55, 0.00]`; read repeating, the edge is `[0.58, 0.53, 0.01]`.
+#[test]
+fn a_terrain_chunks_weights_do_not_wrap_at_its_edge() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+    let green = halves_texture(&mut s, [0, 255, 0], [0, 255, 0]);
+    let weight = s.scene.textures.load_with(
+        2,
+        1,
+        &[255, 0, 0, 0, 0, 255, 0, 0],
+        bsengine_core::TextureImportSettings {
+            srgb: false,
+            ..Default::default()
+        },
+    );
+    s.add_chunk(
+        floor_quad(),
+        Mat4::IDENTITY,
+        weight,
+        [red, green, red, red],
+        Vec3::new(0.5, 0.5, 0.0),
+    );
+    // The floor runs from x = -50; probe 0 is at x = -49, probe 1 at -1,
+    // where the two texels meet.
+    let volume = ProbeVolumeParams {
+        origin: Vec3::new(-49.0, 0.5, -1.0),
+        extent: Vec3::new(48.0, 2.0, 2.0),
+        resolution: [2, 2, 2],
+    };
+    let input = s.input(volume, 0.0, 1 << 20);
+    s.run(&input, 6);
+    let (edge, middle) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+    assert!(
+        middle.y > 0.5 * middle.x,
+        "premise: the right texel's green reaches the middle: {middle}"
+    );
+    assert!(
+        edge.y < 0.4 * edge.x,
+        "the edge is the left texel's red, with the sky's grey: {edge}"
+    );
+}

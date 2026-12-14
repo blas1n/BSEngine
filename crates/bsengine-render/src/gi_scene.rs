@@ -196,6 +196,10 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
 /// Before this the bake saw no ground under a terrain scene: a static house
 /// on it was baked lit from below by the sky, with none of the grass's
 /// colour on its walls, and the baked probes over it likewise.
+///
+/// Each chunk's `texture` is its painted mix ([`GiAlbedoSource::Splat`]),
+/// which the bake reads where a ray lands as the realtime GI does; its
+/// `albedo` the mean the bake falls back to without it.
 pub fn terrain_rows(world: &mut World) -> Vec<StaticRow> {
     let mut q = world.query_filtered::<(
         Entity,
@@ -209,7 +213,7 @@ pub fn terrain_rows(world: &mut World) -> Vec<StaticRow> {
         .map(|(entity, mesh, t, gt, splat)| {
             let (albedo, emissive) = surface_of(None, Some(splat), cache);
             StaticRow {
-                texture: None,
+                texture: albedo_texture(None, Some(splat)),
                 emissive_map: None,
                 entity,
                 mesh_id: mesh.mesh_id,

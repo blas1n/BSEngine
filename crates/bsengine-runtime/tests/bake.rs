@@ -84,6 +84,19 @@ impl Probe {
             .unwrap();
     }
 
+    /// [`Self::lightmap_at`] averaged over a 3 x 3 grid across the middle
+    /// of `entity`'s chart: a lightmap of 24 samples a texel is noisy one
+    /// texel at a time.
+    fn lightmap_mean(&self, entity: &str) -> [f32; 3] {
+        let mut sum = glam::Vec3::ZERO;
+        for u in [0.3, 0.5, 0.7] {
+            for v in [0.3, 0.5, 0.7] {
+                sum += glam::Vec3::from(self.lightmap_at(entity, u, v));
+            }
+        }
+        (sum / 9.0).to_array()
+    }
+
     /// The lightmap of `entity` at its uv2 `(u, v)`, decoded (`E / PI`).
     fn lightmap_at(&self, entity: &str, u: f32, v: f32) -> [f32; 3] {
         let data = self.data();
@@ -717,5 +730,176 @@ fn a_static_entitys_texture_reaches_the_bake() {
     assert!(
         r > 0.02 && g < 0.15 * r,
         "under the board is the red floor, not a white one: ({r}, {g})"
+    );
+}
+
+/// A board facing down, named `name`, `size` across, at `(x, y, 0)`.
+fn board(name: &str, x: f32, y: f32, size: f32) -> String {
+    format!(
+        r#"EntityDescriptor(name: "{name}", primitive: Some(Plane), transform: Some((position: ({x}, {y}, 0.0), rotation: (1.0, 0.0, 0.0, 0.0), scale: ({size}, 1.0, {size}))), {STATIC}),"#
+    )
+}
+
+/// An sRGB PNG at `relative`, `width` x `height`, its left half `left` and
+/// its right half `right` (RGBA).
+fn halves_png(probe: &Probe, relative: &str, size: (u32, u32), left: [u8; 4], right: [u8; 4]) {
+    let path = probe.0.join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    image::RgbaImage::from_fn(size.0, size.1, |x, _| {
+        image::Rgba(if x < size.0 / 2 { left } else { right })
+    })
+    .save(&path)
+    .unwrap();
+}
+
+/// `--bake` reads a surface's texture where each ray lands -- as an albedo
+/// texture and as an emissive map: boards over the two halves of a floor
+/// whose texture is red on one side and green on the other store each its
+/// own half's colour. Before, the bake had the floor's mean, yellow under
+/// both. The texture's left half is the floor's -x side (the plane's u runs
+/// along x), so the board at x = -2 is the red one.
+#[test]
+fn the_bake_reads_a_texture_where_each_ray_lands() {
+    let boards = format!(
+        "{}\n    {}",
+        board("Left", -2.0, 0.5, 1.0),
+        board("Right", 2.0, 0.5, 1.0)
+    );
+    for glow in [false, true] {
+        let floor = if glow {
+            r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((scale: (8.0, 1.0, 8.0))), components: [("bsengine_core::material::Material", "(base_color: (0.0, 0.0, 0.0), emissive: (2.0, 2.0, 2.0), emissive_map: \"assets/stripes.png\")"), ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)")]),"#
+                .to_string()
+        } else {
+            format!(
+                r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), texture: Some("assets/stripes.png"), transform: Some((scale: (8.0, 1.0, 8.0))), {STATIC}),"#
+            )
+        };
+        let probe = Probe::with_scene("Indirect", &format!("{boards}\n    {floor}"));
+        halves_png(
+            &probe,
+            "assets/stripes.png",
+            (64, 64),
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+        );
+        // Both backends: CI's runners bake on the CPU, a hardware GPU on
+        // the GPU, and the two read the layers through different code.
+        for backend in ["cpu", "gpu"] {
+            let (out, _) = probe.bake_on(backend);
+            assert_baked(&out);
+            let [lr, lg, _] = probe.lightmap_mean("Left");
+            let [rr, rg, _] = probe.lightmap_mean("Right");
+            // Each its own half's colour, the other's a sliver: the sky's
+            // grey, and the far half seen past 76 degrees. A mean colour
+            // would give red and green alike. And at the factor's
+            // strength, not the mean's: the floor's white albedo times the
+            // texel, its emission of 2 times the texel -- a factor of the
+            // texture's mean (half red, half green) times the texel would
+            // be half as bright. Measured (cpu, gpu): lit 0.14, 0.16 / 0.15,
+            // 0.17; glowing 1.94, 1.90 / 1.95, 1.93.
+            let least = if glow { 1.5 } else { 0.11 };
+            assert!(
+                lr > least && lg < 0.35 * lr && rg > least && rr < 0.35 * rg,
+                "{backend}, glow {glow}: the left board over red, the right over green: \
+                 ({lr}, {lg}), ({rr}, {rg})\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+/// A terrain's painted layers reach the bake where each ray lands: a
+/// splatmap red on its left half and green on its right, a board over each
+/// stores its own half's colour -- the chunk's mix drawn into its uvs, as
+/// the realtime GI keeps it. Before, the chunk bounced one mean of its
+/// layers by its mean weights, yellow under both.
+///
+/// The splatmap is the heightmap's size, a weight per height sample, as
+/// the chunks read it: 9 x 9 over 40 m, its left four columns red and the
+/// rest green, so the weights blend between x = -5 and 0 and the boards sit
+/// clear of that at x = -10 and 10.
+///
+/// The boards have a grey texture of their own, which takes the first
+/// layer, so the chunk's is the second: a bake that read every surface's
+/// first layer would see grey ground.
+///
+/// The baked probes read it likewise: an adaptive volume across both
+/// halves, its probes over the red half see red below them and over the
+/// green half green.
+#[test]
+fn the_bake_reads_a_terrains_paint_where_each_ray_lands() {
+    let grey = |board: String| {
+        board.replace(
+            "primitive: Some(Plane),",
+            r#"primitive: Some(Plane), texture: Some("assets/grey.png"),"#,
+        )
+    };
+    let probe = Probe::with_scene(
+        "Indirect",
+        &(format!(
+            r#"{left}
+    {right}
+    EntityDescriptor(name: "Ground", transform: Some((position: (-20.0, 0.0, -20.0))), components: [("bsengine_scene::types::Terrain", "(heightmap_path: \"assets/terrain/flat.png\", chunk_count: (1, 1), chunk_size: 40.0, height_scale: 1.0, layer0_texture_path: \"assets/terrain/red.png\", layer1_texture_path: \"assets/terrain/green.png\", layer2_texture_path: \"assets/terrain/red.png\", layer3_texture_path: \"assets/terrain/red.png\", splatmap_path: Some(\"assets/terrain/splat.png\"))")]),"#,
+            left = grey(board("Left", -10.0, 1.0, 2.0)),
+            right = grey(board("Right", 10.0, 1.0, 2.0)),
+        ) + r#"
+    EntityDescriptor(name: "Probes", transform: Some((position: (0.0, 2.0, 6.0))), components: [("bsengine_core::light_probe::LightProbeVolume", "(half_extents: (14.0, 1.5, 2.0), placement: Adaptive, update: Once, min_probe_spacing: 2.0, max_probe_spacing: 4.0)")]),"#),
+    );
+    probe.solid_png("assets/grey.png", [128, 128, 128]);
+    probe.solid_png("assets/terrain/red.png", [255, 0, 0]);
+    probe.solid_png("assets/terrain/green.png", [0, 255, 0]);
+    halves_png(
+        &probe,
+        "assets/terrain/splat.png",
+        (9, 9),
+        [255, 0, 0, 0],
+        [0, 255, 0, 0],
+    );
+    image::ImageBuffer::<image::Luma<u16>, _>::from_pixel(9, 9, image::Luma([0u16]))
+        .save(probe.0.join("assets/terrain/flat.png"))
+        .unwrap();
+    let out = probe.bake();
+    assert_baked(&out);
+    // Measured on a GPU: (0.22, 0.01) and (0, 0.11) at the boards'
+    // centres; one mean mix gave (0.09, 0.14) and (0.05, 0.07).
+    let [lr, lg, _] = probe.lightmap_mean("Left");
+    let [rr, rg, _] = probe.lightmap_mean("Right");
+    assert!(
+        lr > 0.05 && lg < 0.35 * lr && rg > 0.05 && rr < 0.35 * rg,
+        "the left board over the red paint, the right over the green: ({lr}, {lg}), ({rr}, \
+         {rg})\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // E / PI facing down (as `a_terrain_shades_the_lightmaps_and_the_baked_
+    // probes_over_it` has it), for the probes over each half -- the volume
+    // lies beside the boards, clear of them.
+    let entry = probe.data().probes.expect("the volume's probes were baked");
+    let bytes = std::fs::read(probe.0.join(&entry.file)).unwrap();
+    let baked = bsengine_bake::probe_bake::decode(&bytes).unwrap();
+    use std::f32::consts::{FRAC_PI_4, PI};
+    let down = |side: f32| {
+        let downs: Vec<glam::Vec3> = baked
+            .layout
+            .probes
+            .iter()
+            .zip(&baked.probes)
+            .filter(|(p, _)| p.position.x * side > 8.0)
+            .map(|(_, b)| {
+                let sh = b.sh;
+                (sh[0] * (0.282_095 * PI) - sh[1] * (0.488_603 * 2.0 * PI / 3.0)
+                    + sh[6] * (0.315_392 * 2.0 * FRAC_PI_4))
+                    / PI
+            })
+            .collect();
+        assert!(downs.len() > 2, "premise: probes over the half at {side}");
+        downs.iter().sum::<glam::Vec3>() / downs.len() as f32
+    };
+    // Measured on a GPU: (0.31, 0.05, 0.05) and (0.05, 0.31, 0.05), of
+    // 160 probes -- the grey a fifth, as SH rings the sky into "down".
+    let (red, green) = (down(-1.0), down(1.0));
+    assert!(
+        red.x > 0.1 && red.y < 0.35 * red.x && green.y > 0.1 && green.x < 0.35 * green.y,
+        "the probes over the red half see red below, over the green half green: {red}, {green}"
     );
 }

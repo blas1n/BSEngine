@@ -52,6 +52,16 @@
 //! Every chunk is a layer of its own, from the same [`MAX_GI_ALBEDO_LAYERS`]
 //! as the materials' textures, which are given theirs first: a material's
 //! texture is usually shared by many renderers, a chunk's mix by none.
+//!
+//! # The offline bake
+//!
+//! `--bake` reads the same layers ([`read_back_layers`]): drawn the same
+//! way and copied to the CPU, as `bsengine_bake::BakeInput::textures`. So
+//! a lightmap and the realtime probes beside it bounce the same colours --
+//! a texture's, a chunk's painted mix -- where before the bake had one mean
+//! per surface. Unity's and Godot's bakers likewise read a low-resolution
+//! render of each material (their meta pass, their albedo atlas) rather
+//! than the material's textures themselves.
 
 use std::collections::HashMap;
 
@@ -430,8 +440,10 @@ impl GiAlbedoArray {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
+                // `COPY_SRC` for [`read_back_layers`].
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
         );
@@ -740,6 +752,105 @@ impl GiAlbedoArray {
 }
 
 /// The array's entry in a tracer's bind group layout.
+/// What a renderer's layer is drawn from, for [`read_back_layers`]: its
+/// source, and for a terrain chunk the mesh and the place it is drawn at
+/// (ignored for a texture), as the realtime GI asks for one.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerSource {
+    /// A texture, or a terrain chunk's layers and weights.
+    pub source: GiAlbedoSource,
+    /// The chunk's mesh, drawn into its uvs.
+    pub mesh_id: u64,
+    /// Where the chunk is: its layers are read at the world position.
+    pub model: Mat4,
+}
+
+/// The layers the realtime GI would draw for `sources`, read back for an
+/// offline bake: each drawn as the GI's own array draws it (a texture
+/// through its mips, a terrain chunk's mix into its uvs), and level 0 of
+/// each copied out as a `BakeTexture` -- with, for each source, the index
+/// of its texture among them. `None` for one that has none: not on the GPU
+/// yet, or past [`MAX_GI_ALBEDO_LAYERS`] (warned, as the GI warns), whose
+/// surfaces then bake with their mean colour as before. Two sources of one
+/// texture share it. Blocks until the copy is read.
+pub fn read_back_layers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    registry: &crate::texture::GpuTextureRegistry,
+    meshes: &crate::mesh::GpuMeshRegistry,
+    sources: &[LayerSource],
+) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
+    let wanted: Vec<Want> = sources
+        .iter()
+        .map(|s| Want::new(s.source, s.mesh_id, s.model))
+        .collect();
+    let mut array = GiAlbedoArray::new(device);
+    let assigned = array.update(device, queue, Some(registry), meshes, &wanted);
+    let indices: Vec<Option<u32>> = wanted
+        .iter()
+        .map(|w| assigned.get(&w.key()).copied())
+        .collect();
+    // A fresh array fills from layer 0 up, with no gaps.
+    let count = assigned.values().map(|l| l + 1).max().unwrap_or(0);
+    if count == 0 {
+        return (Vec::new(), indices);
+    }
+    // 256 texels of 4 bytes is a row of 1024: the 256-byte row alignment
+    // a copy asks for, as it stands.
+    let row = GI_ALBEDO_SIZE * 4;
+    let layer_bytes = u64::from(row * GI_ALBEDO_SIZE);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gi albedo read back"),
+        size: layer_bytes * u64::from(count),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gi albedo read back"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &array.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(GI_ALBEDO_SIZE),
+            },
+        },
+        wgpu::Extent3d {
+            width: GI_ALBEDO_SIZE,
+            height: GI_ALBEDO_SIZE,
+            depth_or_array_layers: count,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .expect("map_async reported nothing")
+        .expect("the gi albedo layers could not be read back");
+    let bytes = slice.get_mapped_range().expect("a mapped buffer");
+    let textures = bytes
+        .chunks_exact(layer_bytes as usize)
+        .map(|layer| bsengine_bake::BakeTexture {
+            width: GI_ALBEDO_SIZE,
+            height: GI_ALBEDO_SIZE,
+            texels: layer.as_chunks::<4>().0.to_vec(),
+        })
+        .collect();
+    (textures, indices)
+}
+
 pub(crate) fn array_layout_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,

@@ -820,22 +820,33 @@ fn the_bake_reads_a_texture_where_each_ray_lands() {
 /// rest green, so the weights blend between x = -5 and 0 and the boards sit
 /// clear of that at x = -10 and 10.
 ///
+/// The boards have a grey texture of their own, which takes the first
+/// layer, so the chunk's is the second: a bake that read every surface's
+/// first layer would see grey ground.
+///
 /// The baked probes read it likewise: an adaptive volume across both
 /// halves, its probes over the red half see red below them and over the
 /// green half green.
 #[test]
 fn the_bake_reads_a_terrains_paint_where_each_ray_lands() {
+    let grey = |board: String| {
+        board.replace(
+            "primitive: Some(Plane),",
+            r#"primitive: Some(Plane), texture: Some("assets/grey.png"),"#,
+        )
+    };
     let probe = Probe::with_scene(
         "Indirect",
         &(format!(
             r#"{left}
     {right}
     EntityDescriptor(name: "Ground", transform: Some((position: (-20.0, 0.0, -20.0))), components: [("bsengine_scene::types::Terrain", "(heightmap_path: \"assets/terrain/flat.png\", chunk_count: (1, 1), chunk_size: 40.0, height_scale: 1.0, layer0_texture_path: \"assets/terrain/red.png\", layer1_texture_path: \"assets/terrain/green.png\", layer2_texture_path: \"assets/terrain/red.png\", layer3_texture_path: \"assets/terrain/red.png\", splatmap_path: Some(\"assets/terrain/splat.png\"))")]),"#,
-            left = board("Left", -10.0, 1.0, 2.0),
-            right = board("Right", 10.0, 1.0, 2.0),
+            left = grey(board("Left", -10.0, 1.0, 2.0)),
+            right = grey(board("Right", 10.0, 1.0, 2.0)),
         ) + r#"
     EntityDescriptor(name: "Probes", transform: Some((position: (0.0, 2.0, 6.0))), components: [("bsengine_core::light_probe::LightProbeVolume", "(half_extents: (14.0, 1.5, 2.0), placement: Adaptive, update: Once, min_probe_spacing: 2.0, max_probe_spacing: 4.0)")]),"#),
     );
+    probe.solid_png("assets/grey.png", [128, 128, 128]);
     probe.solid_png("assets/terrain/red.png", [255, 0, 0]);
     probe.solid_png("assets/terrain/green.png", [0, 255, 0]);
     halves_png(

@@ -819,17 +819,22 @@ fn the_bake_reads_a_texture_where_each_ray_lands() {
 /// the chunks read it: 9 x 9 over 40 m, its left four columns red and the
 /// rest green, so the weights blend between x = -5 and 0 and the boards sit
 /// clear of that at x = -10 and 10.
+///
+/// The baked probes read it likewise: an adaptive volume across both
+/// halves, its probes over the red half see red below them and over the
+/// green half green.
 #[test]
 fn the_bake_reads_a_terrains_paint_where_each_ray_lands() {
     let probe = Probe::with_scene(
         "Indirect",
-        &format!(
+        &(format!(
             r#"{left}
     {right}
     EntityDescriptor(name: "Ground", transform: Some((position: (-20.0, 0.0, -20.0))), components: [("bsengine_scene::types::Terrain", "(heightmap_path: \"assets/terrain/flat.png\", chunk_count: (1, 1), chunk_size: 40.0, height_scale: 1.0, layer0_texture_path: \"assets/terrain/red.png\", layer1_texture_path: \"assets/terrain/green.png\", layer2_texture_path: \"assets/terrain/red.png\", layer3_texture_path: \"assets/terrain/red.png\", splatmap_path: Some(\"assets/terrain/splat.png\"))")]),"#,
             left = board("Left", -10.0, 1.0, 2.0),
             right = board("Right", 10.0, 1.0, 2.0),
-        ),
+        ) + r#"
+    EntityDescriptor(name: "Probes", transform: Some((position: (0.0, 2.0, 6.0))), components: [("bsengine_core::light_probe::LightProbeVolume", "(half_extents: (14.0, 1.5, 2.0), placement: Adaptive, update: Once, min_probe_spacing: 2.0, max_probe_spacing: 4.0)")]),"#),
     );
     probe.solid_png("assets/terrain/red.png", [255, 0, 0]);
     probe.solid_png("assets/terrain/green.png", [0, 255, 0]);
@@ -854,5 +859,37 @@ fn the_bake_reads_a_terrains_paint_where_each_ray_lands() {
         "the left board over the red paint, the right over the green: ({lr}, {lg}), ({rr}, \
          {rg})\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    // E / PI facing down (as `a_terrain_shades_the_lightmaps_and_the_baked_
+    // probes_over_it` has it), for the probes over each half -- the volume
+    // lies beside the boards, clear of them.
+    let entry = probe.data().probes.expect("the volume's probes were baked");
+    let bytes = std::fs::read(probe.0.join(&entry.file)).unwrap();
+    let baked = bsengine_bake::probe_bake::decode(&bytes).unwrap();
+    use std::f32::consts::{FRAC_PI_4, PI};
+    let down = |side: f32| {
+        let downs: Vec<glam::Vec3> = baked
+            .layout
+            .probes
+            .iter()
+            .zip(&baked.probes)
+            .filter(|(p, _)| p.position.x * side > 8.0)
+            .map(|(_, b)| {
+                let sh = b.sh;
+                (sh[0] * (0.282_095 * PI) - sh[1] * (0.488_603 * 2.0 * PI / 3.0)
+                    + sh[6] * (0.315_392 * 2.0 * FRAC_PI_4))
+                    / PI
+            })
+            .collect();
+        assert!(downs.len() > 2, "premise: probes over the half at {side}");
+        downs.iter().sum::<glam::Vec3>() / downs.len() as f32
+    };
+    // Measured on a GPU: (0.31, 0.05, 0.05) and (0.05, 0.31, 0.05), of
+    // 160 probes -- the grey a fifth, as SH rings the sky into "down".
+    let (red, green) = (down(-1.0), down(1.0));
+    assert!(
+        red.x > 0.1 && red.y < 0.35 * red.x && green.y > 0.1 && green.x < 0.35 * green.y,
+        "the probes over the red half see red below, over the green half green: {red}, {green}"
     );
 }

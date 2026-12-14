@@ -767,9 +767,8 @@ fn the_bake_reads_a_texture_where_each_ray_lands() {
     );
     for glow in [false, true] {
         let floor = if glow {
-            format!(
-                r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((scale: (8.0, 1.0, 8.0))), components: [("bsengine_core::material::Material", "(base_color: (0.0, 0.0, 0.0), emissive: (2.0, 2.0, 2.0), emissive_map: \"assets/stripes.png\")"), ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)")]),"#
-            )
+            r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((scale: (8.0, 1.0, 8.0))), components: [("bsengine_core::material::Material", "(base_color: (0.0, 0.0, 0.0), emissive: (2.0, 2.0, 2.0), emissive_map: \"assets/stripes.png\")"), ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)")]),"#
+                .to_string()
         } else {
             format!(
                 r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), texture: Some("assets/stripes.png"), transform: Some((scale: (8.0, 1.0, 8.0))), {STATIC}),"#

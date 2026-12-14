@@ -165,6 +165,7 @@ pub fn run_bake(args: &BakeArgs) -> Result<BakeReport, String> {
             renderers: &gathered.renderers,
             lights: &lights,
             sky: &sky,
+            textures: &[],
         },
         &settings,
     );
@@ -270,6 +271,7 @@ fn bake_probe_volume(
             renderers: &gathered.renderers,
             lights,
             sky,
+            textures: &[],
         },
         layout,
         &bsengine_bake::probe_bake::ProbeBakeSettings {

@@ -37,19 +37,78 @@ pub struct BakeTriangle {
     /// Texture coordinates (`Vertex::uv`), for a tracer that samples the
     /// surface's albedo texture where a ray meets it.
     pub uv: [Vec2; 3],
-    /// Which of the tracer's albedo textures `uv` reads, or [`NO_TEXTURE`]:
-    /// then `albedo` is the whole of the colour. With one, `albedo` is the
-    /// factor the texel is multiplied by. The bake's own tracers never
-    /// sample one (they read `albedo`, a texture's mean already in it); the
-    /// realtime GI's do (`bsengine-rhi-wgpu`'s GI albedo array).
+    /// Which of the tracer's textures `uv` reads for the albedo, or
+    /// [`NO_TEXTURE`]: then `albedo` is the whole of the colour. With one,
+    /// `albedo` is the factor the texel is multiplied by. An index into
+    /// the bake's [`crate::BakeInput::textures`] -- read by both of its
+    /// tracers -- and into the realtime GI's albedo array, a layer each
+    /// (`bsengine-rhi-wgpu`'s `gi_albedo`).
     pub texture: u32,
     /// Which of the same textures is the surface's emissive map, read
     /// through the same `uv`, or [`NO_TEXTURE`]: then `emissive` is the
     /// whole of the emission. With one, `emissive` is the factor its texel
-    /// is multiplied by, as the mesh shader's `emissive * map`. Again the
-    /// realtime GI's tracers alone read it; the bake's read `emissive`, the
-    /// map's mean already in it.
+    /// is multiplied by, as the mesh shader's `emissive * map`.
     pub emissive_texture: u32,
+}
+
+/// A texture a tracer reads where a ray lands ([`BakeTriangle::texture`],
+/// [`BakeTriangle::emissive_texture`]): sRGB RGBA8 texels, row by row --
+/// the realtime GI's layers as they are, read back -- sampled as its
+/// tracers sample them: bilinear, repeating, the alpha ignored, the
+/// texels decoded to linear before they are mixed (what the GPU's sRGB
+/// filtering does). At the top level only: a bake's paths average many
+/// rays over a texel's footprint, which is the filtering the realtime
+/// tracers' ray cones stand in for with a frame's few.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BakeTexture {
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` texels, the first row first.
+    pub texels: Vec<[u8; 4]>,
+}
+
+impl BakeTexture {
+    /// The linear colour at `uv`, between the four texels nearest it, the
+    /// texture repeating past `[0, 1]` either way.
+    pub fn sample(&self, uv: Vec2) -> Vec3 {
+        let (w, h) = (self.width.max(1) as i64, self.height.max(1) as i64);
+        if self.texels.len() < (w * h) as usize {
+            return Vec3::ONE;
+        }
+        // Texel centres at `(i + 0.5) / w`, as a GPU sampler puts them.
+        let x = uv.x * w as f32 - 0.5;
+        let y = uv.y * h as f32 - 0.5;
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let at = |xi: i64, yi: i64| {
+            let t = self.texels[(yi.rem_euclid(h) * w + xi.rem_euclid(w)) as usize];
+            Vec3::new(
+                srgb_to_linear(t[0]),
+                srgb_to_linear(t[1]),
+                srgb_to_linear(t[2]),
+            )
+        };
+        let top = at(x0, y0).lerp(at(x0 + 1, y0), fx);
+        let bottom = at(x0, y0 + 1).lerp(at(x0 + 1, y0 + 1), fx);
+        top.lerp(bottom, fy)
+    }
+}
+
+/// An sRGB byte as linear light: the transfer function an `Rgba8UnormSrgb`
+/// texture is read through, from a table built once.
+fn srgb_to_linear(c: u8) -> f32 {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })[c as usize]
 }
 
 /// [`BakeTriangle::texture`] for a triangle whose colour is its `albedo`
@@ -559,5 +618,36 @@ mod tests {
             Vec3::ZERO,
             "the bottom row is black"
         );
+    }
+
+    /// `BakeTexture::sample` is a GPU sampler's bilinear, repeating read of
+    /// an sRGB texture: a texel's centre is its colour, linear; halfway
+    /// between two texels is their mean, past either edge too (the texture
+    /// repeats); and the mix is of linear values, not of the bytes.
+    #[test]
+    fn a_texture_samples_as_a_repeating_bilinear_srgb_read() {
+        let t = BakeTexture {
+            width: 2,
+            height: 1,
+            texels: vec![[255, 0, 0, 255], [0, 128, 0, 255]],
+        };
+        let grey = 0.215_861_6; // 128 through the sRGB curve
+        let close = |a: Vec3, b: Vec3| (a - b).length() < 1e-5;
+        assert!(close(t.sample(Vec2::new(0.25, 0.5)), Vec3::X));
+        assert!(close(
+            t.sample(Vec2::new(0.75, 0.5)),
+            Vec3::new(0.0, grey, 0.0)
+        ));
+        let half = Vec3::new(0.5, grey * 0.5, 0.0);
+        assert!(close(t.sample(Vec2::new(0.5, 0.5)), half));
+        // Between the last texel and the first, repeating -- either way.
+        assert!(
+            close(t.sample(Vec2::new(0.0, 0.5)), half),
+            "{}",
+            t.sample(Vec2::new(0.0, 0.5))
+        );
+        assert!(close(t.sample(Vec2::new(1.0, 0.5)), half));
+        assert!(close(t.sample(Vec2::new(-0.75, 0.5)), Vec3::X));
+        assert!(close(t.sample(Vec2::new(1.25, 3.5)), Vec3::X));
     }
 }

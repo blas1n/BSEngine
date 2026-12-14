@@ -38,6 +38,51 @@ struct Params {
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var<uniform> scene: Scene;
 @group(0) @binding(6) var sky: texture_2d<f32>;
+// The surfaces' textures, a layer each (`BakeTexture`), and the bilinear,
+// repeating sampler `BakeTexture::sample` reads them as.
+@group(0) @binding(7) var textures: texture_2d_array<f32>;
+@group(0) @binding(8) var textures_sampler: sampler;
+
+// ---- the surface where a ray lands (`trace.rs::World::surface`) ----------
+struct Surface {
+    albedo: vec3<f32>,
+    emissive: vec3<f32>,
+};
+// Triangle `tri`'s albedo and emission where the ray `o + t d` crosses it:
+// each factor times its texture at the hit's uv when it names one
+// (`uv2_texture.z` and `.w`, -1 for none). The uv from the corners' weights
+// as Moller-Trumbore finds them -- the CPU tree's `Hit::b1`, `b2`. At the
+// top level: the samples average the footprint (`BakeTexture`).
+fn surface(tri: Tri, o: vec3<f32>, d: vec3<f32>) -> Surface {
+    var albedo = tri.albedo.xyz;
+    var emissive = tri.emissive.xyz;
+    let layer = tri.uv2_texture.z;
+    let emissive_layer = tri.uv2_texture.w;
+    if layer < 0.0 && emissive_layer < 0.0 {
+        return Surface(albedo, emissive);
+    }
+    let p0 = tri.p0.xyz;
+    let e1 = tri.p1.xyz - p0;
+    let e2 = tri.p2.xyz - p0;
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    var b = vec2<f32>(0.0);
+    if abs(det) >= 1e-12 {
+        let inv = 1.0 / det;
+        let s = o - p0;
+        b = vec2<f32>(dot(s, p) * inv, dot(d, cross(s, e1)) * inv);
+    }
+    let uv = tri.uv01.xy * (1.0 - b.x - b.y) + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
+    if layer >= 0.0 {
+        albedo = albedo * textureSampleLevel(
+            textures, textures_sampler, uv, i32(layer + 0.5), 0.0).rgb;
+    }
+    if emissive_layer >= 0.0 {
+        emissive = emissive * textureSampleLevel(
+            textures, textures_sampler, uv, i32(emissive_layer + 0.5), 0.0).rgb;
+    }
+    return Surface(albedo, emissive);
+}
 
 // ---- the path (`trace.rs::World::incoming`, without recursion) -----------
 // The CPU's `emissive + albedo * (E_direct / pi + incoming(next))`, unrolled:
@@ -62,11 +107,12 @@ fn incoming(o0: vec3<f32>, d0: vec3<f32>) -> vec3<f32> {
             break;
         }
         let y = o + d * hit.t + ng * EPS;
-        radiance += throughput * (tri.emissive.xyz + tri.albedo.xyz * all_lights(y, ng) / PI);
+        let surf = surface(tri, o, d);
+        radiance += throughput * (surf.emissive + surf.albedo * all_lights(y, ng) / PI);
         if depth >= params.bounces {
             break;
         }
-        throughput *= tri.albedo.xyz;
+        throughput *= surf.albedo;
         d = cosine_hemisphere(ng);
         o = y;
         depth += 1u;

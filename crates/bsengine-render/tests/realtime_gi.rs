@@ -305,6 +305,7 @@ fn baked_probes_reach_the_surface_and_hand_back_to_the_grid() {
             renderers: &[],
             lights: &[],
             sky: &bsengine_bake::Sky::Uniform(Vec3::splat(0.5)),
+            textures: &[],
         },
         layout,
         &bsengine_bake::probe_bake::ProbeBakeSettings {

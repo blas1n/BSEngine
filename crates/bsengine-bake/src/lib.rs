@@ -24,7 +24,7 @@ pub mod trace;
 
 pub use gpu::{is_hardware, GpuBaker};
 pub use pack::{Packing, Placement};
-pub use scene::{BakeLight, BakeTriangle, Contribution, Sky, NO_LIGHTMAP, NO_TEXTURE};
+pub use scene::{BakeLight, BakeTexture, BakeTriangle, Contribution, Sky, NO_LIGHTMAP, NO_TEXTURE};
 pub use trace::{Texel, TraceSettings};
 
 use bvh::Bvh;
@@ -49,6 +49,10 @@ pub struct BakeInput<'a> {
     /// Lights that take part in the bake (realtime-only ones left out).
     pub lights: &'a [BakeLight],
     pub sky: &'a Sky,
+    /// The textures the triangles' [`BakeTriangle::texture`] and
+    /// [`BakeTriangle::emissive_texture`] name, all one size (the GPU
+    /// backend binds them as one array).
+    pub textures: &'a [BakeTexture],
 }
 
 /// How a bake is run.
@@ -128,6 +132,7 @@ impl LightmapBaker for CpuBaker {
             triangles: input.triangles,
             lights: input.lights,
             sky: input.sky,
+            textures: input.textures,
             settings: settings.trace,
         };
         // Each texel seeds its own generator, so the order rayon runs them in
@@ -367,6 +372,138 @@ pub fn decode_rgbm(rgba: [u8; 4], range: f32) -> Vec3 {
     Vec3::new(r, g, b) * a * range
 }
 
+/// Scenes the CPU, GPU and probe tests share.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+
+    /// 16 x 16 texels, the left half red and the right half green.
+    pub(crate) fn red_green() -> BakeTexture {
+        BakeTexture {
+            width: 16,
+            height: 16,
+            texels: (0..256)
+                .map(|i| {
+                    if i % 16 < 8 {
+                        [255, 0, 0, 255]
+                    } else {
+                        [0, 255, 0, 255]
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// An 8 m floor at the origin facing up (`NO_LIGHTMAP`, traced only),
+    /// reading [`red_green`] as texture 0, and two 0.5 m receivers facing
+    /// down at it from 0.5 m up: renderer 0 over x = -2, renderer 1 over
+    /// x = +2. The floor's uvs run from 0.5 to 1.5 along x, so its x < 0
+    /// half reads the texture's green half and its x > 0 half -- past 1,
+    /// the texture repeating -- the red. With `glow` the texture is the
+    /// floor's emissive map, under an emission of 2 and no albedo; without,
+    /// its albedo texture, under a factor of 0.5, lit by the sky.
+    pub(crate) fn striped_floor(glow: bool) -> Vec<BakeTriangle> {
+        let p = [
+            Vec3::new(-4.0, 0.0, 4.0),
+            Vec3::new(4.0, 0.0, 4.0),
+            Vec3::new(4.0, 0.0, -4.0),
+            Vec3::new(-4.0, 0.0, -4.0),
+        ];
+        let uv = [
+            Vec2::new(0.5, 0.0),
+            Vec2::new(1.5, 0.0),
+            Vec2::new(1.5, 1.0),
+            Vec2::new(0.5, 1.0),
+        ];
+        let mut out = Vec::new();
+        for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+            out.push(BakeTriangle {
+                positions: [p[a], p[b], p[c]],
+                normals: [Vec3::Y; 3],
+                uv2: [Vec2::ZERO; 3],
+                albedo: Vec3::splat(if glow { 0.0 } else { 0.5 }),
+                emissive: Vec3::splat(if glow { 2.0 } else { 0.0 }),
+                renderer: NO_LIGHTMAP,
+                uv: [uv[a], uv[b], uv[c]],
+                texture: if glow { NO_TEXTURE } else { 0 },
+                emissive_texture: if glow { 0 } else { NO_TEXTURE },
+            });
+        }
+        for (renderer, x) in [(0, -2.0), (1, 2.0)] {
+            let q = [
+                Vec3::new(x - 0.25, 0.5, -0.25),
+                Vec3::new(x + 0.25, 0.5, -0.25),
+                Vec3::new(x + 0.25, 0.5, 0.25),
+                Vec3::new(x - 0.25, 0.5, 0.25),
+            ];
+            let uv2 = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+            ];
+            for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+                out.push(BakeTriangle {
+                    positions: [q[a], q[b], q[c]],
+                    normals: [Vec3::NEG_Y; 3],
+                    uv2: [uv2[a], uv2[b], uv2[c]],
+                    albedo: Vec3::splat(0.5),
+                    emissive: Vec3::ZERO,
+                    renderer,
+                    uv: [Vec2::ZERO; 3],
+                    texture: NO_TEXTURE,
+                    emissive_texture: NO_TEXTURE,
+                });
+            }
+        }
+        out
+    }
+
+    /// The mean of every texel the renderer's rectangle covers.
+    pub(crate) fn mean_of(out: &BakeOutput, renderer: usize) -> Vec3 {
+        let p = out.placements[renderer];
+        let size = out.layer_size;
+        let texels: Vec<Vec3> = (p.y..p.y + p.side)
+            .flat_map(|y| (p.x..p.x + p.side).map(move |x| (x, y)))
+            .map(|(x, y)| out.layers[p.layer as usize][(y * size + x) as usize])
+            .collect();
+        texels.iter().sum::<Vec3>() / texels.len() as f32
+    }
+
+    /// What [`striped_floor`] is baked with, by either backend.
+    pub(crate) fn striped_settings() -> BakeSettings {
+        BakeSettings {
+            trace: TraceSettings {
+                samples: 256,
+                bounces: 2,
+                seed: 5,
+            },
+            texels_per_unit: 8.0,
+            layer_size: 64,
+            max_layers: 1,
+            bake_direct: false,
+        }
+    }
+
+    /// Each receiver of [`striped_floor`] sees the half of the floor under
+    /// it: over the green half green, over the red half red, at the
+    /// factor's strength -- `(left, right)` being renderers 0 and 1.
+    pub(crate) fn assert_striped(left: Vec3, right: Vec3, glow: bool) {
+        // The factor: 2 of emission, or 0.5 of the sky's 1 (each nearly
+        // all of what the receiver sees -- the floor fills its view to
+        // within 14 degrees of the horizon).
+        let (lo, hi) = if glow { (1.7, 2.05) } else { (0.38, 0.52) };
+        assert!(
+            left.y > lo && left.y < hi && left.x < left.y / 8.0,
+            "the receiver over the green half: {left}"
+        );
+        assert!(
+            right.x > lo && right.x < hi && right.y < right.x / 8.0,
+            "the receiver over the red half, past u = 1: {right}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +569,7 @@ mod tests {
                 }],
                 lights: &[],
                 sky: &sky,
+                textures: &[],
             },
             &settings(),
         );
@@ -482,6 +620,7 @@ mod tests {
                 }],
                 lights: &[],
                 sky: &sky,
+                textures: &[],
             },
             &settings(),
         );
@@ -514,6 +653,7 @@ mod tests {
                 }],
                 lights: &[],
                 sky: &sky,
+                textures: &[],
             },
             &settings(),
         );
@@ -561,6 +701,7 @@ mod tests {
             ],
             lights: &[],
             sky: &sky,
+            textures: &[],
         };
         let a = CpuBaker.bake(&input, &settings());
         let b = CpuBaker.bake(&input, &settings());
@@ -598,5 +739,31 @@ mod tests {
             );
         }
         assert_eq!(encode_rgbm(&[Vec3::ZERO], 8.0)[..3], [0, 0, 0]);
+    }
+
+    /// Where a ray lands on a textured surface, the bake reads the texture
+    /// there: each receiver over the striped floor takes the colour of the
+    /// half under it, as its albedo (lit by the sky) and as its emission.
+    /// Before, both read the floor's one colour -- here half red, half
+    /// green: yellow-brown either side.
+    #[test]
+    fn a_ray_reads_the_texture_where_it_lands() {
+        use fixtures::*;
+        for glow in [false, true] {
+            let tris = striped_floor(glow);
+            let out = CpuBaker.bake(
+                &BakeInput {
+                    triangles: &tris,
+                    renderers: &[RendererInfo {
+                        resolution_scale: 1.0,
+                    }; 2],
+                    lights: &[],
+                    sky: &Sky::Uniform(Vec3::ONE),
+                    textures: &[red_green()],
+                },
+                &striped_settings(),
+            );
+            assert_striped(mean_of(&out, 0), mean_of(&out, 1), glow);
+        }
     }
 }

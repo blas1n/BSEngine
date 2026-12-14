@@ -90,6 +90,7 @@ pub fn bake_probes(
         triangles: input.triangles,
         lights: input.lights,
         sky: input.sky,
+        textures: input.textures,
         settings: TraceSettings {
             samples: 1,
             bounces: settings.bounces.max(1),
@@ -607,6 +608,7 @@ mod tests {
                 }],
                 lights: &[],
                 sky,
+                textures: &[],
             },
             layout(tris),
             &ProbeBakeSettings {
@@ -718,6 +720,7 @@ mod tests {
                 }],
                 lights: &[],
                 sky: &Sky::Uniform(Vec3::ZERO),
+                textures: &[],
             },
             layout,
             &ProbeBakeSettings {
@@ -791,6 +794,7 @@ mod tests {
                 }],
                 lights: &[],
                 sky: &Sky::Uniform(Vec3::ONE),
+                textures: &[],
             },
             layout,
             &ProbeBakeSettings {
@@ -897,6 +901,7 @@ mod tests {
                 }],
                 lights: &[],
                 sky: &Sky::Uniform(Vec3::ONE),
+                textures: &[],
             },
             layout,
             &ProbeBakeSettings {
@@ -979,5 +984,75 @@ mod tests {
         assert_eq!(f16_bits(1.0e6), 0x7c00, "saturates");
         // A subnormal half.
         assert!((f16_to_f32(f16_bits(1.0e-6)) - 1.0e-6).abs() < 6.0e-8);
+    }
+
+    /// A baked probe reads the texture where its rays land, as a lightmap
+    /// texel does: over each half of the striped floor (`crate::fixtures`,
+    /// the floor glowing through its emissive map), a probe's irradiance
+    /// facing down is that half's colour.
+    #[test]
+    fn a_baked_probe_reads_the_texture_where_its_rays_land() {
+        use crate::fixtures::*;
+        let tris = striped_floor(true);
+        let layout = BrickLayout::build(
+            &BrickSettings {
+                origin: Vec3::new(-3.0, 0.1, -1.0),
+                extent: Vec3::new(6.0, 0.6, 2.0),
+                min_spacing: 1.0,
+                max_spacing: 1.0,
+                max_probes: 4096,
+                max_bricks: 512,
+            },
+            &tris.iter().map(|t| t.positions).collect::<Vec<_>>(),
+        );
+        let baked = bake_probes(
+            &BakeInput {
+                triangles: &tris,
+                renderers: &[RendererInfo {
+                    resolution_scale: 1.0,
+                }; 2],
+                lights: &[],
+                sky: &Sky::Uniform(Vec3::ZERO),
+                textures: &[red_green()],
+            },
+            layout.clone(),
+            &ProbeBakeSettings {
+                rays: 256,
+                bounces: 1,
+                seed: 1,
+                relocation: false,
+            },
+        );
+        // The probe nearest each point, and what it sees looking down.
+        let seen = |at: Vec3| {
+            let (i, probe) = layout
+                .probes
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    (a.1.position - at)
+                        .length()
+                        .total_cmp(&(b.1.position - at).length())
+                })
+                .expect("premise: the volume has probes");
+            assert!(
+                (probe.position - at).length() < 0.8,
+                "premise: a probe near {at}, not {}",
+                probe.position
+            );
+            irradiance(&baked.probes[i].sh, Vec3::NEG_Y) / std::f32::consts::PI
+        };
+        let (left, right) = (
+            seen(Vec3::new(-2.0, 0.5, 0.0)),
+            seen(Vec3::new(2.0, 0.5, 0.0)),
+        );
+        assert!(
+            left.y > 1.0 && left.x < left.y / 8.0,
+            "over the green half: {left}"
+        );
+        assert!(
+            right.x > 1.0 && right.y < right.x / 8.0,
+            "over the red half: {right}"
+        );
     }
 }

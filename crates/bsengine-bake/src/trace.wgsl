@@ -18,8 +18,9 @@ struct Node {
 // Corners, the shading normal (already turned to face the side the vertex
 // normals face, as `trace.rs` turns it), albedo and emissive; the corners'
 // texture coordinates (`uv01.xy`, `uv01.zw`, `uv2_texture.xy`) and which
-// albedo texture they read (`uv2_texture.z`, -1 for none), for a consumer
-// that samples one at a hit (`gpu_scene::GpuTri`).
+// albedo texture they read (`uv2_texture.z`, -1 for none) and which
+// emissive map (`uv2_texture.w`, likewise), for a consumer that samples them
+// at a hit (`gpu_scene::GpuTri`).
 struct Tri {
     p0: vec4<f32>,
     p1: vec4<f32>,

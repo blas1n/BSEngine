@@ -346,6 +346,7 @@ impl GiScene {
             texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture::texture(
                 texture, factor,
             )),
+            emissive_map: None,
         });
     }
 
@@ -358,6 +359,7 @@ impl GiScene {
             albedo,
             emissive,
             texture: None,
+            emissive_map: None,
         });
     }
 
@@ -379,6 +381,7 @@ impl GiScene {
                 albedo,
                 emissive,
                 texture: None,
+                emissive_map: None,
             });
         self.dynamics.len() - 1
     }
@@ -400,6 +403,7 @@ impl GiScene {
                 albedo,
                 emissive,
                 texture: None,
+                emissive_map: None,
             });
         mesh_id
     }
@@ -427,6 +431,7 @@ impl GiScene {
                 albedo,
                 emissive,
                 texture: None,
+                emissive_map: None,
             });
         mesh_id
     }
@@ -1362,6 +1367,7 @@ fn a_floors_vertex_colour_is_the_colour_it_bounces() {
                 albedo: Vec3::splat(rho),
                 emissive: Vec3::ZERO,
                 texture: None,
+                emissive_map: None,
             });
         }
         let input = s.input(floor_volume(), 0.0, 1 << 20);
@@ -1398,6 +1404,7 @@ fn renderers_sharing_a_mesh_share_its_tree_and_keep_their_materials() {
         albedo: Vec3::ZERO,
         emissive: Vec3::splat(1.0),
         texture: None,
+        emissive_map: None,
     });
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 3);
@@ -2305,6 +2312,7 @@ fn furnace_room_triangles() -> Vec<bsengine_bake::BakeTriangle> {
                 renderer: 0,
                 uv: [glam::Vec2::ZERO; 3],
                 texture: bsengine_bake::NO_TEXTURE,
+                emissive_texture: bsengine_bake::NO_TEXTURE,
             });
         }
     }
@@ -4093,6 +4101,7 @@ impl GiScene {
                 texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture::texture(
                     texture, factor,
                 )),
+                emissive_map: None,
             });
     }
 
@@ -4592,6 +4601,7 @@ impl GiScene {
                     ),
                     albedo: Vec3::ONE,
                 }),
+                emissive_map: None,
             });
     }
 }
@@ -4822,4 +4832,197 @@ fn a_terrain_chunks_weights_do_not_wrap_at_its_edge() {
         edge.y < 0.4 * edge.x,
         "the edge is the left texel's red, with the sky's grey: {edge}"
     );
+}
+
+// ---- emissive maps ---------------------------------------------------------
+
+impl GiScene {
+    /// A black quad -- so all it sends is its own light -- emitting
+    /// `factor` times `map` where a ray lands, `mean` where the map has no
+    /// layer: static, or moving and placed by `model`.
+    fn add_glowing(
+        &mut self,
+        moving: bool,
+        corners: [Vec3; 4],
+        model: Mat4,
+        factor: Vec3,
+        map: u64,
+        mean: Vec3,
+    ) {
+        let mesh_id = self.scene.push_quad_uv(corners);
+        let emissive_map = Some(bsengine_rhi_wgpu::realtime_gi::GiEmissiveMap {
+            id: map,
+            emissive: factor,
+        });
+        if moving {
+            self.dynamics
+                .push(bsengine_rhi_wgpu::realtime_gi::GiDynamic {
+                    mesh_id,
+                    model,
+                    albedo: Vec3::ZERO,
+                    emissive: mean,
+                    texture: None,
+                    emissive_map,
+                });
+        } else {
+            assert_eq!(model, Mat4::IDENTITY, "a static quad is built in place");
+            self.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
+                mesh_id,
+                model,
+                albedo: Vec3::ZERO,
+                emissive: mean,
+                texture: None,
+                emissive_map,
+            });
+        }
+    }
+}
+
+/// A floor glows where its emissive map is lit, not over the whole of it:
+/// a map red for x < 0 and green past it, times an emission of 2, lights
+/// the probe over each half with that half's colour. The map's mean -- all
+/// the tracers had before, and what the renderer's own `emissive` holds --
+/// lights both alike, yellow. No sun and no sky, and the floor black: its
+/// light is its emission alone.
+///
+/// The moving floor is built 50 units off along -x and placed back, so the
+/// map is found only through the ray in the mesh's own space, as the
+/// albedo texture's is.
+///
+/// Measured, both cases: `[1.80, 0.19, 0]` on the left, `[0.20, 1.80, 0]`
+/// on the right.
+#[test]
+fn a_floor_glows_where_its_emissive_map_is_lit() {
+    let glow = 2.0f32;
+    let mean = Vec3::new(glow * 0.5, glow * 0.5, 0.0);
+    for moving in [false, true] {
+        let mut s = GiScene::new(Vec3::ZERO);
+        let map = halves_texture(&mut s, [255, 0, 0], [0, 255, 0]);
+        let off = Vec3::new(-50.0, 0.0, 0.0);
+        if moving {
+            s.add_glowing(
+                true,
+                floor_quad().map(|p| p + off),
+                Mat4::from_translation(-off),
+                Vec3::splat(glow),
+                map,
+                mean,
+            );
+        } else {
+            s.add_glowing(
+                false,
+                floor_quad(),
+                Mat4::IDENTITY,
+                Vec3::splat(glow),
+                map,
+                mean,
+            );
+        }
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        assert_eq!(
+            s.scene.surface.gi_albedo_stats().live,
+            1,
+            "premise: the map has a layer"
+        );
+        // Probes 0 and 1: the volume's first row, at x = -1 and x = +1.
+        let (left, right) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+        assert!(
+            left.x > 3.0 * left.y && right.y > 3.0 * right.x,
+            "moving: {moving}: red glow under the left probe, green under the right: \
+             {left}, {right}"
+        );
+        // The factor multiplies the texel: 2 x (most of the hemisphere red).
+        assert!(
+            left.x > 1.5 && right.y > 1.5,
+            "moving: {moving}: the map times the emission of 2: {left}, {right}"
+        );
+    }
+}
+
+/// Where the map has no layer -- here it is not on the GPU at all, as a map
+/// still loading is not -- the renderer's own emission, the map's mean in
+/// it, stands in: yellow, not the factor's red and not black.
+///
+/// And a map that arrives after the static geometry was built rebuilds it,
+/// and the floor then glows the map. The factor is made the mean then on
+/// purpose: the emission the triangles carry is the same before and after,
+/// so it is the layer alone that has to start the rebuild.
+#[test]
+fn an_emissive_map_without_a_layer_glows_its_mean() {
+    let mean = Vec3::new(1.0, 1.0, 0.0);
+    for moving in [false, true] {
+        let mut s = GiScene::new(Vec3::ZERO);
+        s.add_glowing(
+            moving,
+            floor_quad(),
+            Mat4::IDENTITY,
+            Vec3::new(2.0, 0.0, 0.0),
+            0xdead_beef,
+            mean,
+        );
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 3);
+        assert_eq!(
+            s.scene.surface.gi_albedo_stats().live,
+            0,
+            "premise: the map has no layer"
+        );
+        let below = s.irradiance(0, Vec3::NEG_Y);
+        assert!(
+            (below.x - 1.0).abs() < 0.05 && (below.y - 1.0).abs() < 0.05,
+            "moving: {moving}: the mean's yellow: {below}"
+        );
+        if moving {
+            continue;
+        }
+        let red = halves_texture(&mut s, [255, 0, 0], [255, 0, 0]);
+        s.statics[0].emissive_map = Some(bsengine_rhi_wgpu::realtime_gi::GiEmissiveMap {
+            id: red,
+            emissive: mean,
+        });
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        let now = s.irradiance(0, Vec3::NEG_Y);
+        assert!(
+            (now.x - 1.0).abs() < 0.05 && now.y < 0.05,
+            "the arrived map's red: {now}"
+        );
+    }
+}
+
+/// One texture that is both a surface's albedo texture and its emissive
+/// map is one layer of the array, not two: the layers are the textures,
+/// whatever reads them. And each read multiplies its own factor: a white
+/// texture under an albedo of 0.5 and an emission of 1 in a black room
+/// lights the probe above with the emission alone (nothing else lights the
+/// floor for it to reflect), 1.
+#[test]
+fn a_texture_that_is_albedo_and_emissive_map_is_one_layer() {
+    let mut s = GiScene::new(Vec3::ZERO);
+    let white = halves_texture(&mut s, [255; 3], [255; 3]);
+    let mesh_id = s.scene.push_quad_uv(floor_quad());
+    s.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
+        mesh_id,
+        model: Mat4::IDENTITY,
+        albedo: Vec3::splat(0.5),
+        emissive: Vec3::ONE,
+        texture: Some(bsengine_rhi_wgpu::realtime_gi::GiTexture::texture(
+            white,
+            Vec3::splat(0.5),
+        )),
+        emissive_map: Some(bsengine_rhi_wgpu::realtime_gi::GiEmissiveMap {
+            id: white,
+            emissive: Vec3::ONE,
+        }),
+    });
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 3);
+    assert_eq!(
+        s.scene.surface.gi_albedo_stats().live,
+        1,
+        "one layer for both"
+    );
+    let below = s.irradiance(0, Vec3::NEG_Y).x;
+    assert!((below - 1.0).abs() < 0.05, "the floor's emission: {below}");
 }

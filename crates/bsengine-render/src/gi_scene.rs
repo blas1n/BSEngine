@@ -46,6 +46,10 @@ pub struct StaticRow {
     /// terrain chunk's layers mixed -- and the colour it is multiplied by
     /// ([`albedo_texture`]).
     pub texture: Option<(GiAlbedoSource, Vec3)>,
+    /// The emissive map a tracer samples where a ray lands -- its id in the
+    /// `GpuTextureRegistry` -- and the emission it is multiplied by
+    /// ([`emissive_map`]).
+    pub emissive_map: Option<(u64, Vec3)>,
 }
 
 /// What GI bounces light off an entity with, `(albedo, emissive)`.
@@ -128,6 +132,28 @@ fn albedo_texture(
     Some((GiAlbedoSource::Texture(m.texture_id?), *m.base_color))
 }
 
+/// The emissive map a tracer samples where a ray meets the renderer, and
+/// the emission it multiplies -- [`surface_of`]'s emissive without the
+/// map's mean, which stands in where the map cannot be sampled: the
+/// material's map, read through the same uvs as its albedo texture, as the
+/// mesh shader reads it (`emissive * map`). Before the map was sampled, a
+/// surface whose map lit a stripe glowed over the whole of it at the
+/// stripe's share. A terrain chunk emits nothing.
+fn emissive_map(
+    mat: Option<&Material>,
+    splat: Option<&TerrainSplat>,
+    cache: Option<&TextureCache>,
+) -> Option<(u64, Vec3)> {
+    if splat.is_some() {
+        return None;
+    }
+    let m = mat?;
+    if m.emissive_map.is_empty() {
+        return None;
+    }
+    Some((cache?.id_for(&m.emissive_map)?, *m.emissive))
+}
+
 /// Every [`LightmapStatic`] entity with a mesh, in entity order.
 pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
     let mut q = world.query::<(
@@ -145,6 +171,7 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
             let (albedo, emissive) = surface_of(mat, splat, cache);
             StaticRow {
                 texture: albedo_texture(mat, splat),
+                emissive_map: emissive_map(mat, splat, cache),
                 entity,
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
@@ -183,6 +210,7 @@ pub fn terrain_rows(world: &mut World) -> Vec<StaticRow> {
             let (albedo, emissive) = surface_of(None, Some(splat), cache);
             StaticRow {
                 texture: None,
+                emissive_map: None,
                 entity,
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
@@ -207,6 +235,8 @@ pub struct DynamicRow {
     pub emissive: Vec3,
     /// As [`StaticRow::texture`].
     pub texture: Option<(GiAlbedoSource, Vec3)>,
+    /// As [`StaticRow::emissive_map`].
+    pub emissive_map: Option<(u64, Vec3)>,
 }
 
 /// Every other renderer realtime GI traces, in entity order: each one with a
@@ -232,6 +262,7 @@ pub fn dynamic_rows(world: &mut World) -> Vec<DynamicRow> {
             let (albedo, emissive) = surface_of(mat, splat, cache);
             DynamicRow {
                 texture: albedo_texture(mat, splat),
+                emissive_map: emissive_map(mat, splat, cache),
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
                 albedo,

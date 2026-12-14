@@ -1475,6 +1475,10 @@ mod tests {
     /// emissive map's. Before, a textured material bounced its factor alone
     /// -- here (0.5, 1, 1) instead of (0.5, 0.503, 0) -- and a half-black
     /// emissive map glowed as if it were white all over.
+    ///
+    /// And where a tracer can sample them, the row names the texture and the
+    /// emissive map with the factors their texels multiply: the material's
+    /// own, without the means.
     #[test]
     fn realtime_gi_takes_a_materials_texture_and_emissive_map_into_account() {
         let dir = std::env::temp_dir().join(format!("bse_render_gi_mat_{}", std::process::id()));
@@ -1517,17 +1521,12 @@ mod tests {
             app.update();
         }
         let material = app.world().get::<Material>(e).unwrap();
-        assert!(
-            material.texture_id.is_some(),
-            "premise: the texture resolved"
-        );
-        assert!(
-            app.world()
-                .resource::<TextureCache>()
-                .id_for(&material.emissive_map)
-                .is_some(),
-            "premise: the emissive map uploaded"
-        );
+        let texture = material.texture_id.expect("premise: the texture resolved");
+        let map = app
+            .world()
+            .resource::<TextureCache>()
+            .id_for(&material.emissive_map)
+            .expect("premise: the emissive map uploaded");
 
         let rows = crate::gi_scene::dynamic_rows(app.world_mut());
         assert_eq!(rows.len(), 1);
@@ -1539,6 +1538,18 @@ mod tests {
         assert!(
             (emissive - Vec3::new(1.0, 2.0, 3.0)).abs().max_element() < 1e-3,
             "emissive {emissive}"
+        );
+        assert_eq!(
+            rows[0].texture,
+            Some((
+                bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Texture(texture),
+                Vec3::new(0.5, 1.0, 1.0)
+            ))
+        );
+        assert_eq!(
+            rows[0].emissive_map,
+            Some((map, Vec3::new(2.0, 4.0, 6.0))),
+            "the map, times the material's emissive"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

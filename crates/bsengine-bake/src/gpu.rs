@@ -1638,7 +1638,7 @@ fn cs_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
             let input = BakeInput {
                 triangles: &tris,
                 renderers: &renderers(2),
-                lights: &[],
+                lights: &striped_lights(glow),
                 sky: &Sky::Uniform(Vec3::ONE),
                 textures: &textures,
             };

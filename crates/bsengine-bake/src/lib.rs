@@ -401,7 +401,13 @@ pub(crate) mod fixtures {
     /// half reads the texture's green half and its x > 0 half -- past 1,
     /// the texture repeating -- the red. With `glow` the texture is the
     /// floor's emissive map, under an emission of 2 and no albedo; without,
-    /// its albedo texture, under a factor of 0.5, lit by the sky.
+    /// its albedo texture, under a factor of 0.5, lit by the sky and by
+    /// [`striped_lights`]' sun.
+    ///
+    /// Each triangle's corners are listed from one whose u is shared by the
+    /// next, so u moves with the third corner's weight alone: weights given
+    /// to the wrong corners read u along z, the stripes' boundary under
+    /// both receivers.
     pub(crate) fn striped_floor(glow: bool) -> Vec<BakeTriangle> {
         let p = [
             Vec3::new(-4.0, 0.0, 4.0),
@@ -416,7 +422,7 @@ pub(crate) mod fixtures {
             Vec2::new(0.5, 1.0),
         ];
         let mut out = Vec::new();
-        for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+        for [a, b, c] in [[1, 2, 0], [3, 0, 2]] {
             out.push(BakeTriangle {
                 positions: [p[a], p[b], p[c]],
                 normals: [Vec3::Y; 3],
@@ -459,6 +465,22 @@ pub(crate) mod fixtures {
         out
     }
 
+    /// The lights [`striped_floor`] is baked with: none for the glowing
+    /// floor; for the textured one, a sun -- `Indirect`, so it lights only
+    /// the floor the receivers see -- leaning away so the receivers' shadows
+    /// fall beside them. The light a hit reflects straight from a light,
+    /// as well as what it passes on.
+    pub(crate) fn striped_lights(glow: bool) -> Vec<BakeLight> {
+        if glow {
+            return Vec::new();
+        }
+        vec![BakeLight::Directional {
+            direction: Vec3::new(0.0, -1.0, 0.6).normalize(),
+            color: Vec3::splat(2.0),
+            contribution: Contribution::Indirect,
+        }]
+    }
+
     /// The mean of every texel the renderer's rectangle covers.
     pub(crate) fn mean_of(out: &BakeOutput, renderer: usize) -> Vec3 {
         let p = out.placements[renderer];
@@ -489,10 +511,12 @@ pub(crate) mod fixtures {
     /// it: over the green half green, over the red half red, at the
     /// factor's strength -- `(left, right)` being renderers 0 and 1.
     pub(crate) fn assert_striped(left: Vec3, right: Vec3, glow: bool) {
-        // The factor: 2 of emission, or 0.5 of the sky's 1 (each nearly
-        // all of what the receiver sees -- the floor fills its view to
-        // within 14 degrees of the horizon).
-        let (lo, hi) = if glow { (1.7, 2.05) } else { (0.38, 0.52) };
+        // The factor: 2 of emission, or 0.5 of the sky's 1 and the sun's
+        // 2 cos 31 / pi (0.55), less the receivers' shadows -- each nearly
+        // all of what the receiver sees, the floor filling its view to
+        // within 14 degrees of the horizon. Measured: 1.95 glowing, 0.68
+        // lit.
+        let (lo, hi) = if glow { (1.7, 2.05) } else { (0.6, 0.75) };
         assert!(
             left.y > lo && left.y < hi && left.x < left.y / 8.0,
             "the receiver over the green half: {left}"
@@ -757,7 +781,7 @@ mod tests {
                     renderers: &[RendererInfo {
                         resolution_scale: 1.0,
                     }; 2],
-                    lights: &[],
+                    lights: &striped_lights(glow),
                     sky: &Sky::Uniform(Vec3::ONE),
                     textures: &[red_green()],
                 },

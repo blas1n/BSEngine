@@ -9,7 +9,10 @@
 //!
 //! What goes in, each converted the way the render plugin converts it for the
 //! GPU (`bsengine-render`'s `point_light_entry` and friends): every
-//! [`LightmapStatic`] entity's mesh and material, every terrain chunk -- baked
+//! [`LightmapStatic`] entity's mesh and material -- its albedo texture and
+//! emissive map as the realtime GI's layers of them, read back, so a ray
+//! reads the colour where it lands --, every terrain chunk (its painted mix
+//! likewise) -- baked
 //! into one atlas rectangle under the `Terrain`'s name when the terrain is
 //! itself `LightmapStatic`, else only traced for its shadow and its bounce
 //! (probes light it) --
@@ -113,7 +116,7 @@ pub fn run_bake(args: &BakeArgs) -> Result<BakeReport, String> {
 
     // Everything the bake reads arrives over frames: the static meshes, the
     // terrain's chunks (spawned once its heightmap and layers have loaded),
-    // and the textures whose mean colours the surfaces bounce with. The
+    // and the textures the surfaces bounce their colours from. The
     // meshes are there on the first frame; the rest came in only by the
     // grace of the two frames below. Measured: a floor's texture lands on
     // frame 1, a terrain with no normal maps on frame 2 -- the last frame
@@ -165,7 +168,7 @@ pub fn run_bake(args: &BakeArgs) -> Result<BakeReport, String> {
             renderers: &gathered.renderers,
             lights: &lights,
             sky: &sky,
-            textures: &[],
+            textures: &gathered.textures,
         },
         &settings,
     );
@@ -271,7 +274,7 @@ fn bake_probe_volume(
             renderers: &gathered.renderers,
             lights,
             sky,
-            textures: &[],
+            textures: &gathered.textures,
         },
         layout,
         &bsengine_bake::probe_bake::ProbeBakeSettings {
@@ -374,6 +377,105 @@ struct Gathered {
     renderers: Vec<RendererInfo>,
     /// The entity name of each renderer, by renderer index.
     names: Vec<String>,
+    /// What the triangles' `texture` and `emissive_texture` index
+    /// ([`read_layers`]).
+    textures: Vec<bsengine_bake::BakeTexture>,
+}
+
+/// The layers a row's surface is read from where a ray lands: its albedo
+/// texture -- a terrain chunk's painted mix included -- and its emissive
+/// map, each as the realtime GI asks for it.
+fn layer_sources(
+    row: &bsengine_render::gi_scene::StaticRow,
+) -> [Option<bsengine_rhi_wgpu::gi_albedo::LayerSource>; 2] {
+    use bsengine_rhi_wgpu::gi_albedo::LayerSource;
+    [
+        row.texture.map(|(source, _)| LayerSource {
+            source,
+            mesh_id: row.mesh_id,
+            model: row.model,
+        }),
+        row.emissive_map.map(|(id, _)| LayerSource {
+            source: bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Texture(id),
+            mesh_id: 0,
+            model: glam::Mat4::IDENTITY,
+        }),
+    ]
+}
+
+/// The renderer's layers of `sources` ([`bsengine_rhi_wgpu::gi_albedo::read_back_layers`])
+/// and each source's index among them. With no renderer to draw them -- or
+/// for a source with no layer -- none, and that surface bakes with its mean
+/// colour, as every surface did before; said on the log, since the bake
+/// then differs from what the realtime GI shows.
+fn read_layers(
+    world: &World,
+    sources: &[bsengine_rhi_wgpu::gi_albedo::LayerSource],
+) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
+    if sources.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let (Some(surface), Some(textures), Some(meshes)) = (
+        world.get_resource::<bsengine_rhi_wgpu::WgpuSurfaceResource>(),
+        world.get_resource::<bsengine_rhi_wgpu::GpuTextureRegistry>(),
+        world.get_resource::<GpuMeshRegistry>(),
+    ) else {
+        tracing::warn!(
+            "lightmap bake: no renderer to draw the surfaces' textures with; they bake with \
+             their mean colours"
+        );
+        return (Vec::new(), vec![None; sources.len()]);
+    };
+    let (device, queue) = (surface.0.device_arc(), surface.0.queue_arc());
+    let (layers, indices) =
+        bsengine_rhi_wgpu::gi_albedo::read_back_layers(&device, &queue, textures, meshes, sources);
+    let missing = indices.iter().filter(|i| i.is_none()).count();
+    if missing > 0 {
+        tracing::warn!(
+            "lightmap bake: {missing} of {} surface textures have no layer to read; those \
+             surfaces bake with their mean colours",
+            sources.len()
+        );
+    }
+    (layers, indices)
+}
+
+/// `row`'s triangles, reading their layers where `layers` has them: then
+/// each colour is the material's factor, the texel multiplying it where a
+/// ray lands, as the realtime GI builds its own (`land_geometry`); where
+/// not, the mean colour `row` carries.
+fn push_row(
+    vertices: &[bsengine_rhi_wgpu::mesh::Vertex],
+    indices: &[u32],
+    row: &bsengine_render::gi_scene::StaticRow,
+    layers: [Option<u32>; 2],
+    renderer: u32,
+    out: &mut Vec<BakeTriangle>,
+) {
+    let (albedo, texture) = match (row.texture, layers[0]) {
+        (Some((_, factor)), Some(layer)) => (factor, layer),
+        _ => (row.albedo, bsengine_bake::NO_TEXTURE),
+    };
+    let (emissive, emissive_texture) = match (row.emissive_map, layers[1]) {
+        (Some((_, factor)), Some(layer)) => (factor, layer),
+        _ => (row.emissive, bsengine_bake::NO_TEXTURE),
+    };
+    let start = out.len();
+    bsengine_render::gi_scene::world_triangles(
+        vertices,
+        indices,
+        &bsengine_render::gi_scene::StaticRow {
+            albedo,
+            emissive,
+            ..row.clone()
+        },
+        renderer,
+        out,
+    );
+    for t in &mut out[start..] {
+        t.texture = texture;
+        t.emissive_texture = emissive_texture;
+    }
 }
 
 /// What one baked renderer is made of: a static entity's mesh, or a static
@@ -457,11 +559,33 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
         ));
     }
 
+    // Every row's layers, read back at once, in the order the rows are
+    // turned into triangles below: the baked renderers' rows, then the
+    // traced terrain's.
+    let ordered: Vec<&bsengine_render::gi_scene::StaticRow> = rows
+        .iter()
+        .flat_map(|(_, source)| match source {
+            Source::Mesh(row) => std::slice::from_ref(row),
+            Source::Terrain { chunks, .. } => chunks.as_slice(),
+        })
+        .chain(&traced_terrain)
+        .collect();
+    let wanted: Vec<[Option<_>; 2]> = ordered.iter().map(|r| layer_sources(r)).collect();
+    let sources: Vec<_> = wanted.iter().flatten().flatten().copied().collect();
+    let (textures, found) = read_layers(world, &sources);
+    let mut found = found.into_iter();
+    let mut layers = wanted
+        .iter()
+        .map(|w| w.map(|s| s.and_then(|_| found.next().flatten())))
+        .collect::<Vec<[Option<u32>; 2]>>()
+        .into_iter();
+
     let registry = world.resource::<GpuMeshRegistry>();
     let mut out = Gathered {
         triangles: Vec::new(),
         renderers: Vec::new(),
         names: Vec::new(),
+        textures,
     };
     for (name, source) in rows {
         let renderer = out.renderers.len() as u32;
@@ -481,10 +605,11 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
                         "'{name}' has no lightmap UVs (uv2 is zero everywhere)"
                     ));
                 }
-                bsengine_render::gi_scene::world_triangles(
+                push_row(
                     vertices,
                     indices,
                     &row,
+                    layers.next().expect("a layer entry a row"),
                     renderer,
                     &mut out.triangles,
                 );
@@ -501,10 +626,11 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
                     let (vertices, indices) = registry
                         .cpu_mesh(row.mesh_id)
                         .ok_or_else(|| format!("a chunk of '{name}' has no mesh copy to bake"))?;
-                    bsengine_render::gi_scene::world_triangles(
+                    push_row(
                         vertices,
                         indices,
                         row,
+                        layers.next().expect("a layer entry a row"),
                         renderer,
                         &mut out.triangles,
                     );
@@ -520,10 +646,11 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
         let (vertices, indices) = registry
             .cpu_mesh(row.mesh_id)
             .ok_or("a terrain chunk has no mesh copy to trace")?;
-        bsengine_render::gi_scene::world_triangles(
+        push_row(
             vertices,
             indices,
             &row,
+            layers.next().expect("a layer entry a row"),
             bsengine_bake::NO_LIGHTMAP,
             &mut out.triangles,
         );

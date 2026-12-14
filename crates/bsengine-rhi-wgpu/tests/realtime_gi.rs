@@ -2358,6 +2358,7 @@ fn baked_bricks_shade_as_the_realtime_bricks_do() {
             }],
             lights: &[],
             sky: &bsengine_bake::Sky::Uniform(Vec3::ZERO),
+            textures: &[],
         },
         layout,
         &bsengine_bake::probe_bake::ProbeBakeSettings {
@@ -2504,6 +2505,7 @@ fn baked_furnace_room(relocation: bool, bounces: u32) -> bsengine_bake::probe_ba
             }],
             lights: &[],
             sky: &bsengine_bake::Sky::Uniform(Vec3::ZERO),
+            textures: &[],
         },
         layout,
         &bsengine_bake::probe_bake::ProbeBakeSettings {
@@ -2679,6 +2681,7 @@ fn baked_bricks_past_the_buffer_grow_it() {
             }],
             lights: &[],
             sky: &bsengine_bake::Sky::Uniform(Vec3::ZERO),
+            textures: &[],
         },
         layout,
         &bsengine_bake::probe_bake::ProbeBakeSettings {

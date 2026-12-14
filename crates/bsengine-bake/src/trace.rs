@@ -11,10 +11,19 @@
 //! Lambertian surface, which is all the runtime's diffuse term assumes.
 //! Every non-realtime light lights those surfaces -- an `Indirect` light's
 //! bounce is baked even though its direct light is not.
+//!
+//! `albedo` and `emissive` are the hit's own, where the triangle names a
+//! texture: its factor times the texture at the point the ray landed
+//! ([`crate::BakeTexture`]). Before, a bake read each surface's mean
+//! colour -- one colour for a whole floor, whatever it was painted with --
+//! while the realtime GI read the texture: the same wall baked and
+//! realtime-lit came out different colours.
 
 use crate::bvh::Bvh;
 use crate::sample::{cosine_hemisphere, Rng};
-use crate::scene::{irradiance, BakeLight, BakeTriangle, Contribution, Sky, EPS};
+use crate::scene::{
+    irradiance, BakeLight, BakeTexture, BakeTriangle, Contribution, Sky, EPS, NO_TEXTURE,
+};
 use glam::Vec3;
 use std::f32::consts::PI;
 
@@ -63,6 +72,9 @@ pub struct World<'a> {
     pub triangles: &'a [BakeTriangle],
     pub lights: &'a [BakeLight],
     pub sky: &'a Sky,
+    /// What [`BakeTriangle::texture`] and [`BakeTriangle::emissive_texture`]
+    /// index.
+    pub textures: &'a [BakeTexture],
     pub settings: TraceSettings,
 }
 
@@ -187,7 +199,37 @@ impl World<'_> {
             let next = cosine_hemisphere(ng, rng.next_f32(), rng.next_f32());
             reflected += self.incoming(y, next, depth + 1, rng);
         }
-        tri.emissive + tri.albedo * reflected
+        let (albedo, emissive) = self.surface(tri, hit.b1, hit.b2);
+        emissive + albedo * reflected
+    }
+
+    /// The albedo and emission of `tri` where a ray crossed it, at the
+    /// weights `b1`, `b2` of its second and third corners: each factor
+    /// times its texture there, when it names one. A texture index past
+    /// the list reads as white -- the factor alone.
+    fn surface(&self, tri: &BakeTriangle, b1: f32, b2: f32) -> (Vec3, Vec3) {
+        if tri.texture == NO_TEXTURE && tri.emissive_texture == NO_TEXTURE {
+            return (tri.albedo, tri.emissive);
+        }
+        let uv = tri.uv[0] * (1.0 - b1 - b2) + tri.uv[1] * b1 + tri.uv[2] * b2;
+        let read = |texture: u32| {
+            debug_assert!(
+                texture == NO_TEXTURE || (texture as usize) < self.textures.len(),
+                "texture {texture} of {}",
+                self.textures.len()
+            );
+            if texture == NO_TEXTURE {
+                Vec3::ONE
+            } else {
+                self.textures
+                    .get(texture as usize)
+                    .map_or(Vec3::ONE, |t| t.sample(uv))
+            }
+        };
+        (
+            tri.albedo * read(tri.texture),
+            tri.emissive * read(tri.emissive_texture),
+        )
     }
 }
 
@@ -227,6 +269,7 @@ mod tests {
             triangles: tris,
             lights,
             sky,
+            textures: &[],
             settings: TraceSettings {
                 samples,
                 bounces: 3,

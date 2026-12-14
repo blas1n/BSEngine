@@ -17,7 +17,9 @@
 //! and the bake uses exactly four (nodes, triangles, texel jobs, output): the
 //! triangles are uploaded in the tree's leaf order, so a leaf names its
 //! triangles directly and the index buffer the CPU tree keeps is not needed.
-//! Lights go in a uniform, the sky in a texture. Those layouts, and the
+//! Lights go in a uniform, the sky in a texture, the surfaces' textures in
+//! one `texture_2d_array` ([`crate::BakeTexture`]: one binding however many
+//! there are, as the realtime GI keeps them). Those layouts, and the
 //! tracing half of the shader, are [`crate::gpu_scene`]'s -- shared with the
 //! renderer's realtime GI, so the two trace with the same code.
 //!
@@ -181,6 +183,22 @@ impl GpuBaker {
                 uniform_layout_entry(4, compute),
                 uniform_layout_entry(5, compute),
                 sky_layout_entry(6, compute),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -255,6 +273,16 @@ impl GpuBaker {
             bytemuck::cast_slice(&sky_image.texels),
         );
         let sky_view = sky.create_view(&Default::default());
+        let (_textures, textures_view) = self.textures(input.textures);
+        // `BakeTexture::sample`'s filter: bilinear, repeating, no mips.
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lightmap bake textures"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
 
         let buffer = |label, contents: &[u8], usage| {
             self.device
@@ -322,6 +350,14 @@ impl GpuBaker {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&sky_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&textures_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
                 },
             ],
         });
@@ -411,6 +447,64 @@ impl GpuBaker {
                 },
             })
             .collect()
+    }
+}
+
+impl GpuBaker {
+    /// `textures` as one sRGB array, a layer each, and its array view; a
+    /// 1 x 1 white layer when there are none, since the binding is there
+    /// either way. Every texture must be the first's size: the realtime
+    /// GI's layers, which is what a bake is given, all are.
+    fn textures(&self, textures: &[crate::BakeTexture]) -> (wgpu::Texture, wgpu::TextureView) {
+        let white = [crate::BakeTexture {
+            width: 1,
+            height: 1,
+            texels: vec![[255; 4]],
+        }];
+        let textures = if textures.is_empty() {
+            &white[..]
+        } else {
+            textures
+        };
+        let (width, height) = (textures[0].width.max(1), textures[0].height.max(1));
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize * textures.len());
+        for t in textures {
+            assert!(
+                t.width == width
+                    && t.height == height
+                    && t.texels.len() == (width * height) as usize,
+                "every bake texture must be {width} x {height}; one is {} x {}",
+                t.width,
+                t.height
+            );
+            bytes.extend(t.texels.iter().flatten());
+        }
+        let texture = self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("lightmap bake textures"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: textures.len() as u32,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &bytes,
+        );
+        // An array view even of one layer: the shader declares
+        // `texture_2d_array`, which a one-layer `D2` view does not bind as.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        (texture, view)
     }
 }
 
@@ -558,6 +652,7 @@ mod tests {
                 renderers: &renderers(1),
                 lights: &[],
                 sky: &sky,
+                textures: &[],
             },
             &settings(16, 2, false),
         );
@@ -594,6 +689,7 @@ mod tests {
                 renderers: &renderers(1),
                 lights: &[],
                 sky: &sky,
+                textures: &[],
             },
             &settings(256, 1, false),
         );
@@ -633,6 +729,7 @@ mod tests {
                 renderers: &renderers(2),
                 lights: &[],
                 sky: &sky,
+                textures: &[],
             },
             &settings(4096, 1, false),
         );
@@ -678,6 +775,7 @@ mod tests {
                         renderers: &renderers(1),
                         lights,
                         sky: &sky,
+                        textures: &[],
                     },
                     &settings(4, 1, true),
                 ),
@@ -710,6 +808,7 @@ mod tests {
                         renderers: &renderers(1),
                         lights: &sun(Contribution::Baked),
                         sky: &sky,
+                        textures: &[],
                     },
                     &settings(4, 1, true),
                 ),
@@ -787,6 +886,7 @@ mod tests {
                         renderers: &renderers(3),
                         lights: &lights,
                         sky: &sky,
+                        textures: &[],
                     },
                     &settings(512, 3, true),
                 ),
@@ -818,6 +918,7 @@ mod tests {
                         renderers: &renderers(3),
                         lights: &lights,
                         sky: &sky,
+                        textures: &[],
                     },
                     &settings(512, 3, true),
                 ),
@@ -864,6 +965,7 @@ mod tests {
                         renderers: &renderers(1),
                         lights: &lights,
                         sky: &sky,
+                        textures: &[],
                     },
                     &settings(4, 1, true),
                 ),
@@ -924,6 +1026,7 @@ mod tests {
                     renderers: &renderers(6),
                     lights: &[],
                     sky: &sky,
+                    textures: &[],
                 },
                 &settings(8, bounces, false),
             );
@@ -967,6 +1070,7 @@ mod tests {
                     renderers: &renderers(2),
                     lights: &lights,
                     sky: &sky,
+                    textures: &[],
                 },
                 // No bounces of interest: the sky is black and the plank's
                 // top is what the sun lights, which the floor cannot see.
@@ -1020,6 +1124,7 @@ mod tests {
                     renderers: &renderers(2),
                     lights: &lights,
                     sky: &sky,
+                    textures: &[],
                 },
                 &settings(64, 2, false),
             );
@@ -1107,6 +1212,7 @@ mod tests {
             renderers: &renderers(renderers_n as usize),
             lights: &lights,
             sky: &sky,
+            textures: &[],
         };
         let texels = crate::prepare(&input, &s).jobs.len();
         let _warm = baker();
@@ -1465,6 +1571,7 @@ fn cs_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
                     renderers: &renderers(2),
                     lights: &[],
                     sky: &sky,
+                    textures: &[],
                 },
                 &settings(32, 2, false),
             )
@@ -1499,6 +1606,7 @@ fn cs_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
             renderers: &renderers(1),
             lights: &sun,
             sky: &sky,
+            textures: &[],
         };
         let s = settings(16, 1, true);
         let one = baker().bake(&input, &s);
@@ -1514,6 +1622,36 @@ fn cs_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         for (a, b) in t1.iter().zip(&tn).chain(d1.iter().zip(&dn)) {
             assert!((*a - *b).length() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    /// The GPU reads a hit's texture as the CPU does -- the same texel at
+    /// the same uv, the texture repeating past 1, the factor applied --
+    /// for an albedo texture and for an emissive map: the same colours
+    /// over each half of the striped floor (`crate::fixtures`).
+    #[test]
+    fn the_gpu_reads_a_hits_texture_as_the_cpu_does() {
+        use crate::fixtures::*;
+        for glow in [false, true] {
+            let tris = striped_floor(glow);
+            let textures = [red_green()];
+            let input = BakeInput {
+                triangles: &tris,
+                renderers: &renderers(2),
+                lights: &striped_lights(glow),
+                sky: &Sky::Uniform(Vec3::ONE),
+                textures: &textures,
+            };
+            let gpu = baker().bake(&input, &striped_settings());
+            let cpu = CpuBaker.bake(&input, &striped_settings());
+            let (left, right) = (mean_of(&gpu, 0), mean_of(&gpu, 1));
+            assert_striped(left, right, glow);
+            for (g, c) in [(left, mean_of(&cpu, 0)), (right, mean_of(&cpu, 1))] {
+                assert!(
+                    (g - c).length() < 0.03 * c.length(),
+                    "glow {glow}: gpu {g} vs cpu {c}"
+                );
+            }
         }
     }
 }

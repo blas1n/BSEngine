@@ -515,6 +515,14 @@ fn instance_ray(i: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> InstanceRay {
 // ray the tree walk met the triangle with -- in the mesh's own space for an
 // instance, as `instance_ray` sends it there.
 //
+// An emissive map is a layer of the same array -- `uv2_texture.w` for the
+// static tree, the instance's `emissive.w` for a moving mesh, -1 for none --
+// read through the same uvs at the same level, and multiplies the emission
+// as the mesh shader's `emissive * map`: the emission there is then the
+// material's factor without the map's mean, which stands in only where the
+// map has no layer. Without it a panel whose map lights a thin stripe glowed
+// over its whole face at the stripe's share of the brightness.
+//
 // The level of the layer is the ray's footprint there, by ray cones
 // (Akenine-Moller et al., Ray Tracing Gems ch. 20, as UE's and DXR's
 // samples choose it): `cone` is the width of the ray's cone at `o` and the
@@ -587,6 +595,7 @@ fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>, cone: vec2<f32>) -> HitSurf
     var albedo = tri.albedo.xyz;
     var emissive = tri.emissive.xyz;
     var layer = tri.uv2_texture.z;
+    var emissive_layer = tri.uv2_texture.w;
     var ro = o;
     var rd = d;
     if hit.instance != NO_HIT {
@@ -595,15 +604,23 @@ fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>, cone: vec2<f32>) -> HitSurf
         albedo = albedo * inst.albedo.xyz;
         emissive = inst.emissive.xyz;
         layer = inst.albedo.w;
+        emissive_layer = inst.emissive.w;
         ro = (inst.world_to_local * vec4<f32>(o, 1.0)).xyz;
         rd = (inst.world_to_local * vec4<f32>(d, 0.0)).xyz;
     }
-    if layer >= 0.0 {
+    if layer >= 0.0 || emissive_layer >= 0.0 {
         let b = hit_barycentrics(hit.tri, ro, rd);
         let uv = tri.uv01.xy * (1.0 - b.x - b.y) + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
         let lod = max(hit_texture_lod(hit.tri, rd, cone.x + cone.y * hit.t), 0.0);
-        let texel = textureSampleLevel(gi_albedo, gi_albedo_sampler, uv, i32(layer + 0.5), lod);
-        albedo = albedo * texel.rgb;
+        if layer >= 0.0 {
+            let texel = textureSampleLevel(gi_albedo, gi_albedo_sampler, uv, i32(layer + 0.5), lod);
+            albedo = albedo * texel.rgb;
+        }
+        if emissive_layer >= 0.0 {
+            let texel = textureSampleLevel(
+                gi_albedo, gi_albedo_sampler, uv, i32(emissive_layer + 0.5), lod);
+            emissive = emissive * texel.rgb;
+        }
     }
     return HitSurface(n, albedo, emissive);
 }
@@ -945,10 +962,27 @@ pub struct GiStatic {
     /// The base colour light bounces with -- its texture's mean colour in
     /// it -- where the texture cannot be sampled.
     pub albedo: Vec3,
-    /// Emitted radiance.
+    /// Emitted radiance -- its emissive map's mean in it -- where the map
+    /// cannot be sampled.
     pub emissive: Vec3,
     /// Its albedo texture, which a ray samples where it hits.
     pub texture: Option<GiTexture>,
+    /// Its emissive map, which a ray samples where it hits.
+    pub emissive_map: Option<GiEmissiveMap>,
+}
+
+/// A renderer's emissive map, as the tracers sample it: a layer of the same
+/// array as the albedo textures ([`crate::gi_albedo`], one layer for a
+/// texture both uses share), and where it has one the hit emits `emissive`
+/// times the texel, the mesh shader's product; where it has none the
+/// renderer's own `emissive`, the map's mean in it, stands in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GiEmissiveMap {
+    /// The map in the `GpuTextureRegistry`.
+    pub id: u64,
+    /// What the texel is multiplied by: the material's emissive, without
+    /// the map's mean that the renderer's `emissive` carries.
+    pub emissive: Vec3,
 }
 
 /// A renderer's albedo texture, as the tracers sample it
@@ -1021,10 +1055,12 @@ pub struct GiDynamic {
     pub model: Mat4,
     /// The base colour light bounces with, as [`GiStatic::albedo`].
     pub albedo: Vec3,
-    /// Emitted radiance.
+    /// Emitted radiance, as [`GiStatic::emissive`].
     pub emissive: Vec3,
     /// Its albedo texture, as [`GiStatic::texture`].
     pub texture: Option<GiTexture>,
+    /// Its emissive map, as [`GiStatic::emissive_map`].
+    pub emissive_map: Option<GiEmissiveMap>,
 }
 
 /// Most moving instances one update traces. Every ray tests each one's box,
@@ -1101,6 +1137,7 @@ pub fn world_triangles(
             uv2: [0, 1, 2].map(|k| Vec2::from(v(k).uv2)),
             uv: [0, 1, 2].map(|k| Vec2::from(v(k).uv)),
             texture: bsengine_bake::NO_TEXTURE,
+            emissive_texture: bsengine_bake::NO_TEXTURE,
             albedo: albedo
                 * ([0, 1, 2]
                     .map(|k| Vec3::from(v(k).color))
@@ -1113,10 +1150,26 @@ pub fn world_triangles(
     }
 }
 
+/// The layers of [`crate::gi_albedo`] a renderer's triangles read, each
+/// `NO_TEXTURE` for none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layers {
+    albedo: u32,
+    emissive: u32,
+}
+
+#[cfg(test)]
+impl Layers {
+    const NONE: Self = Self {
+        albedo: bsengine_bake::NO_TEXTURE,
+        emissive: bsengine_bake::NO_TEXTURE,
+    };
+}
+
 /// A hash of the static set and of the meshes the moving entities draw (in
 /// ascending id order): what decides when the geometry is rebuilt. Where the
 /// moving entities are is not in it -- that is uploaded every frame.
-fn signature(statics: &[GiStatic], layers: &[u32], dynamic_meshes: &[u64]) -> u64 {
+fn signature(statics: &[GiStatic], layers: &[Layers], dynamic_meshes: &[u64]) -> u64 {
     // FNV-1a over the bits: stable across runs, unlike `DefaultHasher`, which
     // a test comparing two surfaces would otherwise trip over.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1137,11 +1190,12 @@ fn signature(statics: &[GiStatic], layers: &[u32], dynamic_meshes: &[u64]) -> u6
         }
     }
     eat(statics.len() as u32);
-    // Which albedo layer each static's triangles read: a texture that
-    // arrives, or a layer taken by another, is a rebuild, as an albedo that
-    // changes is.
-    for &l in layers {
-        eat(l);
+    // Which albedo layer and emissive layer each static's triangles read: a
+    // texture that arrives, or a layer taken by another, is a rebuild, as an
+    // albedo that changes is.
+    for l in layers {
+        eat(l.albedo);
+        eat(l.emissive);
     }
     for id in dynamic_meshes {
         eat(*id as u32);
@@ -1219,7 +1273,7 @@ fn instances(
     trees: &std::collections::HashMap<u64, MeshTree>,
     volume: &ProbeVolumeParams,
 ) -> (Vec<GpuInstance>, bool) {
-    let layers = vec![bsengine_bake::NO_TEXTURE; dynamics.len()];
+    let layers = vec![Layers::NONE; dynamics.len()];
     let (kept, _, over) = instances_with_sources(dynamics, &layers, trees, volume);
     (kept, over)
 }
@@ -1228,7 +1282,7 @@ fn instances(
 /// skinned instance's box is recomputed from on the GPU.
 fn instances_with_sources(
     dynamics: &[GiDynamic],
-    layers: &[u32],
+    layers: &[Layers],
     trees: &std::collections::HashMap<u64, MeshTree>,
     volume: &ProbeVolumeParams,
 ) -> (Vec<GpuInstance>, Vec<usize>, bool) {
@@ -1261,9 +1315,16 @@ fn instances_with_sources(
                     tri_base: tree.tri_base,
                     // The albedo layer in `w`, as a float's value (D3D12
                     // flushes a denormal, which a small integer's bits are),
-                    // -1 for none: `INSTANCES_WGSL`'s `hit_surface`.
-                    albedo: d.albedo.extend(layer_value(layers[source])).to_array(),
-                    emissive: d.emissive.extend(0.0).to_array(),
+                    // -1 for none: `INSTANCES_WGSL`'s `hit_surface`. The
+                    // emissive map's likewise.
+                    albedo: d
+                        .albedo
+                        .extend(layer_value(layers[source].albedo))
+                        .to_array(),
+                    emissive: d
+                        .emissive
+                        .extend(layer_value(layers[source].emissive))
+                        .to_array(),
                 },
                 source,
             ))
@@ -1507,8 +1568,8 @@ fn cs_instance_bounds(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct Readback {
     signature: u64,
     statics: Vec<GiStatic>,
-    /// Per static, the albedo layer its triangles read, or `NO_TEXTURE`.
-    layers: Vec<u32>,
+    /// Per static, the layers its triangles read.
+    layers: Vec<Layers>,
     /// Per static: (vertex offset, vertex bytes, index offset, index bytes)
     /// in `staging`, or `None` for a mesh that was not there to copy.
     ranges: Vec<Option<(u64, u64, u64, u64)>>,
@@ -1949,7 +2010,7 @@ impl RealtimeGi {
         queue: &wgpu::Queue,
         registry: &GpuMeshRegistry,
         statics: &[GiStatic],
-        layers: &[u32],
+        layers: &[Layers],
         dynamics: &[GiDynamic],
     ) {
         let dynamic_meshes = traceable_meshes(registry, dynamics);
@@ -2094,7 +2155,8 @@ impl RealtimeGi {
                     &mut triangles,
                 );
                 for t in &mut triangles[first..] {
-                    t.texture = layer;
+                    t.texture = layer.albedo;
+                    t.emissive_texture = layer.emissive;
                 }
             }
         }
@@ -2296,16 +2358,29 @@ impl RealtimeGi {
         let want = |texture: &Option<GiTexture>, mesh_id: u64, model: Mat4| {
             texture.map(|t| crate::gi_albedo::Want::new(t.source, mesh_id, model))
         };
+        // An emissive map is a texture like any albedo one, and shares its
+        // layer with every other use of the same texture.
+        let want_emissive = |map: &Option<GiEmissiveMap>| {
+            map.map(|m| {
+                crate::gi_albedo::Want::new(GiAlbedoSource::Texture(m.id), 0, Mat4::IDENTITY)
+            })
+        };
         let wanted: Vec<crate::gi_albedo::Want> = input
             .statics
             .iter()
-            .filter_map(|s| want(&s.texture, s.mesh_id, s.model))
-            .chain(
-                input
-                    .dynamics
-                    .iter()
-                    .filter_map(|d| want(&d.texture, d.mesh_id, d.model)),
-            )
+            .flat_map(|s| {
+                [
+                    want(&s.texture, s.mesh_id, s.model),
+                    want_emissive(&s.emissive_map),
+                ]
+            })
+            .chain(input.dynamics.iter().flat_map(|d| {
+                [
+                    want(&d.texture, d.mesh_id, d.model),
+                    want_emissive(&d.emissive_map),
+                ]
+            }))
+            .flatten()
             .collect();
         let assigned = self
             .albedo
@@ -2319,20 +2394,50 @@ impl RealtimeGi {
                 Some((factor, layer)) => (factor, layer),
                 None => (albedo, bsengine_bake::NO_TEXTURE),
             };
-        let (statics, static_layers): (Vec<GiStatic>, Vec<u32>) = input
+        let resolve_emissive =
+            |emissive: Vec3, map: Option<GiEmissiveMap>| match map.and_then(|m| {
+                let key = want_emissive(&Some(m)).expect("a map").key();
+                Some((m.emissive, *assigned.get(&key)?))
+            }) {
+                Some((factor, layer)) => (factor, layer),
+                None => (emissive, bsengine_bake::NO_TEXTURE),
+            };
+        let (statics, static_layers): (Vec<GiStatic>, Vec<Layers>) = input
             .statics
             .iter()
             .map(|s| {
                 let (albedo, layer) = resolve(s.albedo, s.texture, s.mesh_id, s.model);
-                (GiStatic { albedo, ..*s }, layer)
+                let (emissive, emissive_layer) = resolve_emissive(s.emissive, s.emissive_map);
+                (
+                    GiStatic {
+                        albedo,
+                        emissive,
+                        ..*s
+                    },
+                    Layers {
+                        albedo: layer,
+                        emissive: emissive_layer,
+                    },
+                )
             })
             .unzip();
-        let (dynamics, dynamic_layers): (Vec<GiDynamic>, Vec<u32>) = input
+        let (dynamics, dynamic_layers): (Vec<GiDynamic>, Vec<Layers>) = input
             .dynamics
             .iter()
             .map(|d| {
                 let (albedo, layer) = resolve(d.albedo, d.texture, d.mesh_id, d.model);
-                (GiDynamic { albedo, ..*d }, layer)
+                let (emissive, emissive_layer) = resolve_emissive(d.emissive, d.emissive_map);
+                (
+                    GiDynamic {
+                        albedo,
+                        emissive,
+                        ..*d
+                    },
+                    Layers {
+                        albedo: layer,
+                        emissive: emissive_layer,
+                    },
+                )
             })
             .unzip();
         self.request_geometry(device, queue, registry, &statics, &static_layers, &dynamics);
@@ -3134,6 +3239,7 @@ mod tests {
             albedo: Vec3::ONE,
             emissive: Vec3::ZERO,
             texture: None,
+            emissive_map: None,
         }
     }
 

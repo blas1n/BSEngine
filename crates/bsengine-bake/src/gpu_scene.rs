@@ -69,7 +69,8 @@ pub struct GpuTri {
     uv01: [f32; 4],
     /// The third corner's `uv`, then the texture as a float -- its value,
     /// not its bits: D3D12 flushes a float denormal to zero, which is every
-    /// small integer's bits -- or -1 for none.
+    /// small integer's bits -- or -1 for none, and the emissive map
+    /// ([`BakeTriangle::emissive_texture`]) the same way.
     uv2_texture: [f32; 4],
 }
 
@@ -199,12 +200,8 @@ impl GpuGeometry {
                     uv2_texture: [
                         t.uv[2].x,
                         t.uv[2].y,
-                        if t.texture == crate::NO_TEXTURE {
-                            -1.0
-                        } else {
-                            t.texture as f32
-                        },
-                        0.0,
+                        texture_value(t.texture),
+                        texture_value(t.emissive_texture),
                     ],
                 }
             })
@@ -330,6 +327,16 @@ pub fn uniform_layout_entry(
             min_binding_size: None,
         },
         count: None,
+    }
+}
+
+/// A texture as `GpuTri::uv2_texture` holds it: its value as a float, -1
+/// for [`crate::NO_TEXTURE`].
+fn texture_value(texture: u32) -> f32 {
+    if texture == crate::NO_TEXTURE {
+        -1.0
+    } else {
+        texture as f32
     }
 }
 

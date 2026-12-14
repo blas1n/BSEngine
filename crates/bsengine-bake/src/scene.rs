@@ -43,6 +43,13 @@ pub struct BakeTriangle {
     /// sample one (they read `albedo`, a texture's mean already in it); the
     /// realtime GI's do (`bsengine-rhi-wgpu`'s GI albedo array).
     pub texture: u32,
+    /// Which of the same textures is the surface's emissive map, read
+    /// through the same `uv`, or [`NO_TEXTURE`]: then `emissive` is the
+    /// whole of the emission. With one, `emissive` is the factor its texel
+    /// is multiplied by, as the mesh shader's `emissive * map`. Again the
+    /// realtime GI's tracers alone read it; the bake's read `emissive`, the
+    /// map's mean already in it.
+    pub emissive_texture: u32,
 }
 
 /// [`BakeTriangle::texture`] for a triangle whose colour is its `albedo`

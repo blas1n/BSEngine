@@ -205,13 +205,16 @@ impl World<'_> {
 
     /// The albedo and emission of `tri` where a ray crossed it, at the
     /// weights `b1`, `b2` of its second and third corners: each factor
-    /// times its texture there, when it names one. A texture index past
-    /// the list reads as white -- the factor alone.
+    /// times its texture there, when it names one, and the albedo times
+    /// the corners' vertex colours mixed by the same weights. A texture
+    /// index past the list reads as white -- the factor alone.
     fn surface(&self, tri: &BakeTriangle, b1: f32, b2: f32) -> (Vec3, Vec3) {
+        let b0 = 1.0 - b1 - b2;
+        let albedo = tri.albedo * (tri.colors[0] * b0 + tri.colors[1] * b1 + tri.colors[2] * b2);
         if tri.texture == NO_TEXTURE && tri.emissive_texture == NO_TEXTURE {
-            return (tri.albedo, tri.emissive);
+            return (albedo, tri.emissive);
         }
-        let uv = tri.uv[0] * (1.0 - b1 - b2) + tri.uv[1] * b1 + tri.uv[2] * b2;
+        let uv = tri.uv[0] * b0 + tri.uv[1] * b1 + tri.uv[2] * b2;
         let read = |texture: u32| {
             debug_assert!(
                 texture == NO_TEXTURE || (texture as usize) < self.textures.len(),
@@ -227,7 +230,7 @@ impl World<'_> {
             }
         };
         (
-            tri.albedo * read(tri.texture),
+            albedo * read(tri.texture),
             tri.emissive * read(tri.emissive_texture),
         )
     }
@@ -250,6 +253,7 @@ mod tests {
             uv: [glam::Vec2::ZERO; 3],
             texture: crate::NO_TEXTURE,
             emissive_texture: crate::NO_TEXTURE,
+            colors: [Vec3::ONE; 3],
         };
         [
             tri([min, min + u, min + u + v]),

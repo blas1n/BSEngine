@@ -589,10 +589,16 @@ fn hit_texture_lod(i: u32, rd: vec3<f32>, width: f32) -> f32 {
     let texel_side = sqrt(max(ta, 1e-20) / max(pa, 1e-20));
     return log2(max(width * len * texel_side / max(cos_t, 1e-3), 1e-20));
 }
+// The surface where `hit` lands: the corners' albedos (each the material's
+// times its vertex colour, `BakeTriangle::colors`) mixed by the hit's
+// weights, times the instance's material and the layers at the hit's uv.
+// The weights cost a ray-triangle test the hit has already made, so only a
+// triangle whose corners differ, or that reads a layer, pays them again.
 fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>, cone: vec2<f32>) -> HitSurface {
     let tri = tris[hit.tri];
     var n = tri.n.xyz;
     var albedo = tri.albedo.xyz;
+    let painted = any(tri.albedo1.xyz != albedo) || any(tri.albedo2.xyz != albedo);
     var emissive = tri.emissive.xyz;
     var layer = tri.uv2_texture.z;
     var emissive_layer = tri.uv2_texture.w;
@@ -601,16 +607,26 @@ fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>, cone: vec2<f32>) -> HitSurf
     if hit.instance != NO_HIT {
         let inst = instances[hit.instance];
         n = normalize(inst.normal_to_world * n);
-        albedo = albedo * inst.albedo.xyz;
         emissive = inst.emissive.xyz;
         layer = inst.albedo.w;
         emissive_layer = inst.emissive.w;
         ro = (inst.world_to_local * vec4<f32>(o, 1.0)).xyz;
         rd = (inst.world_to_local * vec4<f32>(d, 0.0)).xyz;
     }
-    if layer >= 0.0 || emissive_layer >= 0.0 {
-        let b = hit_barycentrics(hit.tri, ro, rd);
-        let uv = tri.uv01.xy * (1.0 - b.x - b.y) + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
+    let textured = layer >= 0.0 || emissive_layer >= 0.0;
+    var b = vec2<f32>(0.0);
+    if painted || textured {
+        b = hit_barycentrics(hit.tri, ro, rd);
+    }
+    let b0 = 1.0 - b.x - b.y;
+    if painted {
+        albedo = tri.albedo.xyz * b0 + tri.albedo1.xyz * b.x + tri.albedo2.xyz * b.y;
+    }
+    if hit.instance != NO_HIT {
+        albedo = albedo * instances[hit.instance].albedo.xyz;
+    }
+    if textured {
+        let uv = tri.uv01.xy * b0 + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
         let lod = max(hit_texture_lod(hit.tri, rd, cone.x + cone.y * hit.t), 0.0);
         if layer >= 0.0 {
             let texel = textureSampleLevel(gi_albedo, gi_albedo_sampler, uv, i32(layer + 0.5), lod);
@@ -1110,14 +1126,17 @@ pub struct RealtimeGiInput {
 /// The one conversion from a mesh to GI triangles: the update's, and the
 /// lightmap bake's (through `bsengine_render::gi_scene`).
 ///
-/// Each triangle's albedo is `albedo` times the mean of its three vertex
-/// colours: the mesh shader multiplies the vertex colour into the base
-/// colour (`texture * in.col * base_color`), so a glTF painted with
-/// `COLOR_0` -- a red barrel whose material is white -- draws red and
-/// before this bounced white. A moving mesh's triangles are built with a
-/// white `albedo`, so they carry their vertex colour alone, and the
-/// instance's material multiplies it where a ray meets it (`hit_surface`).
-/// Emission is the material's, which the shader does not tint either.
+/// Each triangle's albedo is `albedo`, and its corners carry their vertex
+/// colours ([`BakeTriangle::colors`]), which a tracer mixes where a ray
+/// lands: the mesh shader multiplies the interpolated vertex colour into
+/// the base colour (`texture * in.col * base_color`), so a glTF painted
+/// with `COLOR_0` -- a red barrel whose material is white -- draws red and
+/// once bounced white; then the triangle took the mean of its three, so a
+/// gradient bounced its average from all of it. A moving mesh's triangles
+/// are built with a white `albedo`, so they carry their vertex colours
+/// alone, and the instance's material multiplies them where a ray meets it
+/// (`hit_surface`). Emission is the material's, which the shader does not
+/// tint either.
 pub fn world_triangles(
     vertices: &[Vertex],
     indices: &[u32],
@@ -1138,14 +1157,10 @@ pub fn world_triangles(
             uv: [0, 1, 2].map(|k| Vec2::from(v(k).uv)),
             texture: bsengine_bake::NO_TEXTURE,
             emissive_texture: bsengine_bake::NO_TEXTURE,
-            albedo: albedo
-                * ([0, 1, 2]
-                    .map(|k| Vec3::from(v(k).color))
-                    .iter()
-                    .sum::<Vec3>()
-                    / 3.0),
+            albedo,
             emissive,
             renderer,
+            colors: [0, 1, 2].map(|k| Vec3::from(v(k).color)),
         });
     }
 }
@@ -1429,6 +1444,8 @@ struct Tri {
     emissive: vec4<f32>,
     uv01: vec4<f32>,
     uv2_texture: vec4<f32>,
+    albedo1: vec4<f32>,
+    albedo2: vec4<f32>,
 };
 struct GiInstance {
     world_to_local: mat4x4<f32>,
@@ -3097,13 +3114,13 @@ pub fn build_pipelines_for_testing(
 
 #[cfg(test)]
 mod tests {
-    /// Each triangle bounces the material's albedo times the mean of its own
-    /// three vertex colours, as the GPU interpolates them across it: a red,
-    /// a green and a blue corner give a grey third of each; the second
-    /// triangle, all white, gives the material unchanged. (Not the first
-    /// vertex's colour, not one mean over the whole mesh.)
+    /// Each triangle carries the material's albedo and its own three vertex
+    /// colours, corner by corner, for a tracer to mix where a ray lands:
+    /// a red, a green and a blue corner stay red, green and blue; the
+    /// second triangle, all white, carries white. (Not their mean, not the
+    /// first vertex's colour, not one colour over the whole mesh.)
     #[test]
-    fn a_triangle_bounces_its_vertices_mean_colour() {
+    fn a_triangle_carries_its_vertices_colours() {
         let v = |p: [f32; 3], color: [f32; 3]| crate::mesh::Vertex {
             position: p,
             color,
@@ -3132,16 +3149,9 @@ mod tests {
             &mut out,
         );
         assert_eq!(out.len(), 2);
-        assert!(
-            (out[0].albedo - material / 3.0).length() < 1e-6,
-            "{}",
-            out[0].albedo
-        );
-        assert!(
-            (out[1].albedo - material).length() < 1e-6,
-            "{}",
-            out[1].albedo
-        );
+        assert_eq!([out[0].albedo, out[1].albedo], [material; 2]);
+        assert_eq!(out[0].colors, [Vec3::X, Vec3::Y, Vec3::Z]);
+        assert_eq!(out[1].colors, [Vec3::ONE; 3]);
     }
 
     /// The shader computes every table's place from the header's capacity

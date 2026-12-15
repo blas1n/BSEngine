@@ -560,6 +560,7 @@ mod tests {
                     uv: [glam::Vec2::ZERO; 3],
                     texture: crate::NO_TEXTURE,
                     emissive_texture: crate::NO_TEXTURE,
+                    colors: [Vec3::ONE; 3],
                 });
             }
         }
@@ -879,6 +880,7 @@ mod tests {
                     uv: [glam::Vec2::ZERO; 3],
                     texture: crate::NO_TEXTURE,
                     emissive_texture: crate::NO_TEXTURE,
+                    colors: [Vec3::ONE; 3],
                 })
                 .to_vec()
         };

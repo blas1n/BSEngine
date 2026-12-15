@@ -27,7 +27,8 @@ pub struct BakeTriangle {
     pub normals: [Vec3; 3],
     /// Lightmap coordinates of the renderer's own `[0,1]²` space.
     pub uv2: [Vec2; 3],
-    /// Diffuse reflectance, linear.
+    /// Diffuse reflectance, linear: the material's, which [`Self::colors`]
+    /// and the texture multiply where a ray lands.
     pub albedo: Vec3,
     /// Emitted radiance, linear, as the material's `emissive`.
     pub emissive: Vec3,
@@ -49,6 +50,16 @@ pub struct BakeTriangle {
     /// whole of the emission. With one, `emissive` is the factor its texel
     /// is multiplied by, as the mesh shader's `emissive * map`.
     pub emissive_texture: u32,
+    /// The corners' vertex colours, linear, white for none: mixed by the
+    /// weights of the point a ray lands on and multiplied into
+    /// [`Self::albedo`], as the mesh shader multiplies the interpolated
+    /// vertex colour into its base colour (`texture * in.col * base_color`).
+    /// Unity's meta pass and Unreal's Lightmass both take the surface's
+    /// colour from the material as it renders, vertex colour interpolated
+    /// across the triangle. Before, the triangle carried the mean of its
+    /// three, so a mesh painted with a gradient -- a wall red at its foot
+    /// and white at its top -- bounced pink from all of it.
+    pub colors: [Vec3; 3],
 }
 
 /// A texture a tracer reads where a ray lands ([`BakeTriangle::texture`],

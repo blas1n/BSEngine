@@ -970,3 +970,159 @@ fn without_cube_arrays_a_mirror_ball_reflects_what_the_cube_array_does() {
          another colour than the cube array gives"
     );
 }
+
+/// [`captured`] at `camera.time` = `seconds`, for both frames.
+fn captured_at(h: &mut Harness, make: impl Fn() -> Scene, seconds: f32) -> Vec3 {
+    let at = |h: &mut Harness, mut scene: Scene| {
+        scene.tone_map = Some(bsengine_core::ToneMap::new(
+            bsengine_core::ToneMappingMode::None,
+        ));
+        scene.bloom = Some(bsengine_core::Bloom::default().disabled());
+        scene.ssao = Some(bsengine_core::AmbientOcclusion::default().disabled());
+        let p = floor(&h.render_at_time(&scene, seconds));
+        Vec3::new(linear(p[0]), linear(p[1]), linear(p[2]))
+    };
+    at(
+        h,
+        Scene {
+            reflection_probes: Vec::new(),
+            ..make()
+        },
+    );
+    at(h, make())
+}
+
+/// The red-panel room of [`a_probe_captures_the_emissive_map`], its panel
+/// drawn with the lit custom shader `key` names (`None`: its `Material`).
+fn panel_room(plane: u64, cube: u64, key: Option<&str>) -> impl Fn() -> Scene + '_ {
+    move || {
+        let mut scene = mirror_room(plane, cube, &[(-20.0, 20.0, RED)], Vec3::ZERO, room_probe());
+        if let Some(key) = key {
+            let panel = scene.draws.pop().unwrap();
+            scene.draws.push(panel.shader(key));
+        }
+        scene
+    }
+}
+
+/// A probe captures a lit custom shader's surface, as the screen draws it:
+/// a panel whose `Material` glows red, through a `surface` that turns its
+/// emission green, is reflected green. Before, a capture drew every
+/// custom-shaded mesh as its `Material`, and the mirror showed red under a
+/// panel the camera saw green. Premise: the same panel without the shader
+/// is reflected red, so the green is the shader's.
+#[test]
+fn a_probe_captures_a_lit_custom_shaders_surface() {
+    let mut h = Harness::new();
+    let (plane, cube) = (h.plane(), h.cube());
+    h.compile_shader(
+        "green_panel",
+        "// bsengine: lit
+fn surface(in: VertOut) -> Surface {
+    var s = material_surface(in);
+    // Only the face the probe sees: a capture culling the wrong way
+    // round would see the far, upward face, still red.
+    s.emissive = select(s.emissive, s.emissive.zxy, in.world_normal.y < -0.5);
+    return s;
+}
+",
+    )
+    .expect("the lit shader compiles");
+    let material = captured(&mut h, panel_room(plane, cube, None));
+    let shaded = captured(&mut h, panel_room(plane, cube, Some("green_panel")));
+    assert!(
+        material.x > 0.1 && material.x > 5.0 * material.y,
+        "premise: as its material the panel is reflected red: {material}"
+    );
+    assert!(
+        shaded.y > 0.5 * material.x && shaded.y > 5.0 * shaded.x,
+        "through its surface the panel is reflected green: {shaded} (red was {material})"
+    );
+}
+
+/// The `camera` a lit surface reads in a capture is the probe: its position
+/// is the probe's, and its time the frame's. A panel green only where its
+/// camera stands at the probe's height (y = 2) is reflected green, though
+/// the screen's camera is at y = 3 -- a capture handing the surface the
+/// screen's camera, or none (zeros), reflects it red. Likewise one green
+/// only after five seconds, reflected red at 0 s and green at 10 s.
+#[test]
+fn a_captured_lit_surface_reads_the_probe_as_its_camera() {
+    let mut h = Harness::new();
+    let (plane, cube) = (h.plane(), h.cube());
+    let shader = |test: &str| {
+        format!(
+            "// bsengine: lit
+fn surface(in: VertOut) -> Surface {{
+    var s = material_surface(in);
+    s.emissive = select(s.emissive, s.emissive.zxy, {test});
+    return s;
+}}
+"
+        )
+    };
+    h.compile_shader("at_probe", &shader("abs(camera.cam_pos.y - 2.0) < 0.5"))
+        .expect("the lit shader compiles");
+    h.compile_shader("after_5s", &shader("camera.time > 5.0"))
+        .expect("the lit shader compiles");
+
+    let at_probe = captured(&mut h, panel_room(plane, cube, Some("at_probe")));
+    assert!(
+        at_probe.y > 0.1 && at_probe.y > 5.0 * at_probe.x,
+        "the capture's camera stands at the probe: {at_probe}"
+    );
+
+    let early = captured_at(&mut h, panel_room(plane, cube, Some("after_5s")), 0.0);
+    let late = captured_at(&mut h, panel_room(plane, cube, Some("after_5s")), 10.0);
+    assert!(
+        early.x > 0.1 && early.x > 5.0 * early.y,
+        "premise: at 0 s the panel is still red: {early}"
+    );
+    assert!(
+        late.y > 0.1 && late.y > 5.0 * late.x,
+        "at 10 s the capture's camera.time has passed 5 s: {late}"
+    );
+}
+
+/// An unlit custom shader -- a whole `vs_main`/`fs_main` -- is captured as
+/// its `Material`, as before: it writes its final colour, with nothing to
+/// light. Its panel's red reaches the mirror; the shader's own blue does not.
+#[test]
+fn an_unlit_custom_shader_is_captured_as_its_material() {
+    let mut h = Harness::new();
+    let (plane, cube) = (h.plane(), h.cube());
+    let key = h.constant_colour_shader([0.0, 0.0, 1.0], "blue_panel");
+    let reflected = captured(&mut h, panel_room(plane, cube, Some(&key)));
+    assert!(
+        reflected.x > 0.1 && reflected.x > 5.0 * reflected.z,
+        "the unlit panel is captured as its red material: {reflected}"
+    );
+}
+
+/// A lit surface that names something only the opaque pass declares (the
+/// velocity output's `fragment_velocity`) is still a good shader on screen,
+/// so it is not refused: the capture, which cannot compile it, captures its
+/// panel as
+/// the `Material` (red), as before. Premise: the screen draws it through
+/// its surface -- the shader compiles, which a refusal would not.
+#[test]
+fn a_lit_surface_the_capture_cannot_compile_is_captured_as_its_material() {
+    let mut h = Harness::new();
+    let (plane, cube) = (h.plane(), h.cube());
+    h.compile_shader(
+        "screen_only",
+        "// bsengine: lit
+fn surface(in: VertOut) -> Surface {
+    var s = material_surface(in);
+    s.emissive = s.emissive.zxy + vec3<f32>(0.0 * fragment_velocity(in).x);
+    return s;
+}
+",
+    )
+    .expect("premise: on screen the surface compiles");
+    let reflected = captured(&mut h, panel_room(plane, cube, Some("screen_only")));
+    assert!(
+        reflected.x > 0.1 && reflected.x > 5.0 * reflected.y,
+        "the capture falls back to the red material: {reflected}"
+    );
+}

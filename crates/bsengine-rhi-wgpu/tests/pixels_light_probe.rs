@@ -315,3 +315,53 @@ fn a_green_wall_bleeds_green_not_red() {
          {red:?}, green wall {after:?}"
     );
 }
+
+/// The light probes capture a lit custom shader's surface, as the screen
+/// draws it: a wall whose `Material` glows red, through a `surface` that
+/// turns its emission green, bleeds green onto the floor. Before, a capture
+/// drew every custom-shaded mesh as its `Material`, and the floor went red
+/// beside a wall the camera saw green. Premise: the same wall without the
+/// shader bleeds red, so the green is the shader's. (The reflection probes'
+/// capture, the other pipeline of the two, is `pixels_reflection_probe.rs`'s.)
+#[test]
+fn the_probes_capture_a_lit_custom_shaders_surface() {
+    let mut h = Harness::new();
+    let (plane, cube) = (h.plane(), h.cube());
+    h.compile_shader(
+        "green_wall",
+        "// bsengine: lit
+fn surface(in: VertOut) -> Surface {
+    var s = material_surface(in);
+    // Only the face toward the floor (-x): a capture culling the wrong way
+    // round would see the far face, still red.
+    let toward = in.world_normal.x < -0.5;
+    s.albedo = select(s.albedo, s.albedo.zxy, toward);
+    s.emissive = select(s.emissive, s.emissive.zxy, toward);
+    return s;
+}
+",
+    )
+    .expect("the lit shader compiles");
+    let shaded = |key: Option<&'static str>| {
+        move |p| {
+            let mut scene = wall_and_floor(plane, cube, RED, Vec3::ZERO, p);
+            if let Some(key) = key {
+                let wall = scene.draws.pop().unwrap();
+                scene.draws.push(wall.shader(key));
+            }
+            scene
+        }
+    };
+    let (off, material) = probes_off_then_on(&mut h, shaded(None));
+    let (_, surface) = probes_off_then_on(&mut h, shaded(Some("green_wall")));
+    let before = floor_pixel(&off);
+    let (material, surface) = (floor_pixel(&material), floor_pixel(&surface));
+    assert!(
+        bias(material, R) > bias(before, R) + 12.0,
+        "premise: as its material the wall bleeds red: {before:?} -> {material:?}"
+    );
+    assert!(
+        bias(surface, G) > bias(before, G) + 12.0 && bias(surface, R) < bias(before, R) + 4.0,
+        "through its surface the wall bleeds green, not red: {before:?} -> {surface:?}"
+    );
+}

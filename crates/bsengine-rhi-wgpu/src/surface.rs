@@ -1500,7 +1500,48 @@ struct CaptureUniform {
     inv_view_proj: mat4x4<f32>,
     probe_pos: vec3<f32>,
     cascade_layer: u32,
+    // The face's view direction and the frame's `camera.time`, for the
+    // `camera` a lit custom shader's `surface` reads (below).
+    face_forward: vec3<f32>,
+    time: f32,
 };
+// `MESH_WGSL`'s camera, field for field, as the probe is the camera here:
+// a lit custom shader's `surface` is written against the opaque pass, where
+// `camera` is its uniform, and reads `camera.time` (a shader graph's `Time`
+// node) or `camera.cam_pos` (a rim) like any other name in that pass.
+// Without one the capture could not compile such a surface at all, and
+// captured it as the standard material instead -- a lit panel drawn green
+// on screen was reflected in the colour its `Material` happened to say.
+// Private, filled by `fs_capture` from this face's uniform before it calls
+// `surface`, so no binding changes: the eye is the probe, looking along
+// the face, at the frame's time. The cascades are left zero (the capture
+// samples its one nominated layer, `capture.cascade_layer`, and never
+// through `camera`), and the previous camera is this one: a probe does not
+// move between the faces of one capture.
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+    cascade_view_proj: array<mat4x4<f32>, 4>,
+    cam_pos: vec3<f32>,
+    time: f32,
+    cam_forward: vec3<f32>,
+    cascade_blend: f32,
+    cascade_splits: vec4<f32>,
+    cascade_count: u32,
+    shadow_filter: u32,
+    unjittered_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+};
+var<private> camera: CameraUniform;
+fn capture_camera() -> CameraUniform {
+    var c: CameraUniform;
+    c.view_proj = capture.view_proj;
+    c.cam_pos = capture.probe_pos;
+    c.time = capture.time;
+    c.cam_forward = capture.face_forward;
+    c.unjittered_view_proj = capture.view_proj;
+    c.prev_view_proj = capture.view_proj;
+    return c;
+}
 // The whole of `MESH_WGSL`'s, though the lightmap fields go unread: the
 // material's map fields sit after `prev_model`, and a prefix stopping at
 // `opacity` could not reach them.
@@ -1597,8 +1638,13 @@ struct VertIn {
     @location(1) col: vec3<f32>,
     @location(2) normal: vec3<f32>,
     @location(3) uv: vec2<f32>,
+    @location(4) uv2: vec2<f32>,
     @location(5) tangent: vec4<f32>,
 }
+// `MESH_WGSL`'s `VertOut`, every field by the same name, for the same reason
+// as `CameraUniform` above: a lit `surface` may read any of them. The
+// locations need not match the opaque pass's, only the names. The velocity
+// pair is the clip position twice (a probe sees nothing move).
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) col: vec3<f32>,
@@ -1606,6 +1652,9 @@ struct VertOut {
     @location(2) uv: vec2<f32>,
     @location(3) world_pos: vec3<f32>,
     @location(4) world_tangent: vec4<f32>,
+    @location(5) curr_clip: vec4<f32>,
+    @location(6) prev_clip: vec4<f32>,
+    @location(7) lm_uv: vec2<f32>,
 }
 @vertex
 fn vs_capture(in: VertIn) -> VertOut {
@@ -1622,6 +1671,9 @@ fn vs_capture(in: VertIn) -> VertOut {
     out.world_normal = normalize(normal_matrix * in.normal);
     out.world_tangent = vec4<f32>(normal_matrix * in.tangent.xyz, in.tangent.w);
     out.uv = in.uv;
+    out.curr_clip = out.clip_pos;
+    out.prev_clip = out.clip_pos;
+    out.lm_uv = in.uv2 * model_data.lightmap_scale_offset.xy + model_data.lightmap_scale_offset.zw;
     return out;
 }
 // The directional shadow lookup, filtered. `soft` is `camera.shadow_filter`
@@ -1742,6 +1794,7 @@ fn fs_capture(in: VertOut) -> @location(0) vec4<f32> {
     // The surface as the opaque pass has it -- the material's maps, or the
     // terrain's layers -- without the decals, which are screen-space and
     // have no buffer from a probe's point of view.
+    camera = capture_camera();
     let s = surface(in);
     let n = s.normal;
     // The "eye" for this capture is the probe itself: what the probe records
@@ -1841,6 +1894,16 @@ fn surface(in: VertOut) -> Surface {
 }
 "#
 );
+
+/// [`capture_shading_wgsl`] for a lit custom shader: the material's maps,
+/// for the `material_surface` its `surface` starts from, and the author's
+/// `surface` itself put in front (`compile_and_store_shader`), as the opaque
+/// pass puts it in front of `MESH_LIT_WGSL`. Before this a capture drew
+/// every custom-shaded mesh with [`PROBE_CAPTURE_WGSL`] -- its `Material`,
+/// not what it was drawn as -- so a probe lit or reflected a different
+/// surface from the one on screen, as it did a normal-mapped wall before
+/// the capture read the maps.
+const PROBE_CAPTURE_LIT_WGSL: &str = concat!(capture_shading_wgsl!(), material_surface_wgsl!());
 
 /// [`capture_shading_wgsl`] for the terrain: its layers, through the same
 /// `surface` the terrain's opaque pass shades ([`terrain_surface_wgsl`]).
@@ -2098,7 +2161,7 @@ const POINT_SHADOW_STRIDE: u64 = 256;
 const PROBE_FACE_SIZE: u32 = 16;
 /// Per-face dynamic-offset stride for `probe_capture_uniform_buffer`, same
 /// 256-byte convention as `MODEL_STRIDE` and `POINT_SHADOW_STRIDE`
-/// (`ProbeCaptureUniformData` is 208 bytes).
+/// (`ProbeCaptureUniformData` is 224 bytes).
 const PROBE_CAPTURE_STRIDE: u64 = 256;
 /// Far plane of each probe capture frustum. A probe integrates the whole
 /// sphere around it, so this is "how far away scene geometry still counts",
@@ -2581,6 +2644,10 @@ struct ProbeCaptureUniformData {
     /// Which shadow-map layer this capture samples. A probe has no camera to
     /// measure a cascade split along, so the CPU nominates one.
     cascade_layer: u32,
+    /// The face's view direction: a lit custom shader's `camera.cam_forward`.
+    face_forward: [f32; 3],
+    /// The frame's `camera.time`, for a lit custom shader's `surface`.
+    time: f32,
 }
 
 // The dynamic offset of face `n` is `n * PROBE_CAPTURE_STRIDE`, so a struct
@@ -3893,6 +3960,16 @@ struct LitCustomPipelines {
     /// For `opacity < 1`, blended and masked as the standard material is.
     transparent: std::sync::Arc<wgpu::RenderPipeline>,
     transparent_msaa: Option<std::sync::Arc<wgpu::RenderPipeline>>,
+    /// Its `surface` lit by a probe capture ([`PROBE_CAPTURE_LIT_WGSL`]):
+    /// the light probes' (`Ccw`) and the reflection probes' (`Cw`, the
+    /// flipped faces -- see `reflection_capture_pipeline`). `None` when
+    /// the surface names something only the opaque pass has (the velocity
+    /// output's `fragment_velocity`, say), which a capture then draws as
+    /// the standard material, as every capture did before; the shader
+    /// itself is not refused for it, since on screen it is fine. (A surface
+    /// reading group 2 -- the lights, the decal buffer -- is refused whole
+    /// already, by the reflections' prepass.)
+    capture: Option<[std::sync::Arc<wgpu::RenderPipeline>; 2]>,
 }
 
 /// Everything one custom shader draws with, made together from one module.
@@ -3928,6 +4005,9 @@ struct CustomShaderJob {
     /// standard lighting after it.
     wgsl: String,
     lit: bool,
+    /// For a lit shader whose `surface` also compiles under a probe
+    /// capture's shading: that source, and the capture's layout.
+    capture: Option<(String, std::sync::Arc<wgpu::PipelineLayout>)>,
 }
 
 impl CustomShaderJob {
@@ -3971,6 +4051,23 @@ impl CustomShaderJob {
                 &shader,
                 &self.pipeline_layout,
             );
+            let capture = self.capture.as_ref().map(|(wgsl, layout)| {
+                let module = crate::pipeline_cache::create_shader_module(
+                    &self.device,
+                    wgpu::ShaderModuleDescriptor {
+                        label: Some("lit custom capture shader"),
+                        source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                    },
+                );
+                [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
+                    make(&capture_pipeline_desc(
+                        "lit custom capture pipeline",
+                        &module,
+                        layout,
+                        front_face,
+                    ))
+                })
+            });
             LitCustomPipelines {
                 ssr_normal: make(&ssr_normal_desc(
                     "lit custom ssr normal pipeline",
@@ -3979,6 +4076,7 @@ impl CustomShaderJob {
                 )),
                 transparent: make(&transparent_desc),
                 transparent_msaa: make_msaa(&transparent_desc),
+                capture,
             }
         });
         CustomShaderPipelines {
@@ -4105,6 +4203,14 @@ pub struct WgpuSurface {
     /// Draws scene geometry into a capture face with **direct light only** --
     /// see [`PROBE_CAPTURE_WGSL`] for why that restriction is load-bearing.
     probe_capture_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// Its layout, for a lit custom shader's own capture pipelines
+    /// (`LitCustomPipelines::capture`).
+    probe_capture_layout: std::sync::Arc<wgpu::PipelineLayout>,
+    /// The frame's `elapsed_seconds`, set at the start of `render_frame`:
+    /// what a capture hands a lit custom shader as `camera.time`, so a
+    /// probe captures an animated surface as it is in the frame that
+    /// captures it.
+    capture_time: f32,
     /// Fills the rest of a capture face with the skybox, when one is loaded.
     probe_capture_sky_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     /// Per-face camera for the capture, one `PROBE_CAPTURE_STRIDE` slot per
@@ -6951,6 +7057,8 @@ impl WgpuSurface {
             _probe_capture_depth_texture: probe_capture_depth_texture,
             probe_capture_depth_view,
             probe_capture_pipeline,
+            probe_capture_layout: probe_capture_pipeline_layout.clone(),
+            capture_time: 0.0,
             probe_capture_sky_pipeline,
             probe_capture_uniform_buffer,
             probe_capture_bind_group,
@@ -7789,6 +7897,8 @@ impl WgpuSurface {
                     inv_view_proj: (sky_vp_invs[face] * flip).to_cols_array_2d(),
                     probe_pos: position.to_array(),
                     cascade_layer,
+                    face_forward: CUBE_FACE_DIRS[face].0.to_array(),
+                    time: self.capture_time,
                 };
                 self.queue.write_buffer(
                     &self.probe_capture_uniform_buffer,
@@ -7869,19 +7979,29 @@ impl WgpuSurface {
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
-                pass.set_pipeline(target.pipeline);
-                for (i, (mesh_id, _, tex_id, mat, _)) in draw_calls.iter().enumerate() {
+                for (i, (mesh_id, _, tex_id, mat, custom)) in draw_calls.iter().enumerate() {
                     if i >= MAX_OBJECTS {
                         break;
                     }
                     let Some(mesh) = registry.get(*mesh_id) else {
                         continue;
                     };
-                    // Custom-shader draws are captured with the standard
-                    // capture shader: a custom pipeline binds group 0 as the
-                    // camera uniform, which this pass does not have, and a
-                    // custom shader's output is not decomposable into direct
-                    // light anyway.
+                    // A lit custom shader is captured through its own
+                    // `surface` (`LitCustomPipelines::capture`), lit by the
+                    // capture as the standard material is. An unlit one is
+                    // captured as the standard material: it writes its final
+                    // colour, with nothing to tell its albedo from its light
+                    // -- what Unity's and Godot's bakers likewise cannot
+                    // separate -- and its pipeline binds the screen camera's
+                    // group 0, which this pass does not have.
+                    let pipeline = custom
+                        .as_ref()
+                        .and_then(|path| self.lit_custom_pipelines.get(path))
+                        .and_then(|lit| lit.capture.as_ref())
+                        .map_or(target.pipeline, |capture| {
+                            &*capture[usize::from(target.flip_y)]
+                        });
+                    pass.set_pipeline(pipeline);
                     let tex_bg = self
                         .material_textures
                         .group(material_texture_ids(*tex_id, mat), tex_registry);
@@ -8785,6 +8905,7 @@ impl WgpuSurface {
         // Custom shaders whose device verdict arrived since the last frame
         // start drawing from this one.
         self.settle_custom_shaders();
+        self.capture_time = elapsed_seconds;
 
         // The sub-pixel TAA jitter belongs to *rasterization only*, so it is
         // applied here rather than by the caller, and only to the matrix the
@@ -12200,6 +12321,24 @@ impl WgpuSurface {
     /// at the line the author sees in their file.
     pub fn compile_and_store_shader(&mut self, path: &str, wgsl: &str) -> Result<(), String> {
         let lit = bsengine_shadergraph::is_lit_shader(wgsl);
+        // The author's `surface` again, under a probe capture's shading.
+        // Checked here, on its own: a surface that reads something only the
+        // opaque pass declares is still a good shader on screen, and is
+        // only captured as the standard material (warned once per compile).
+        let capture = lit
+            .then(|| format!("{wgsl}\n{PROBE_CAPTURE_LIT_WGSL}"))
+            .and_then(
+                |capture_wgsl| match Self::validate_wgsl(path, &capture_wgsl) {
+                    Ok(()) => Some((capture_wgsl, self.probe_capture_layout.clone())),
+                    Err(e) => {
+                        tracing::warn!(
+                            "[custom_shader] '{path}' cannot be drawn by a probe capture, \
+                         which captures it as the standard material:\n{e}"
+                        );
+                        None
+                    }
+                },
+            );
         let wgsl = if lit {
             // The same layout as the standard mesh shader: both bind the one
             // light group, whose binding 13 follows `cube_arrays`.
@@ -12223,6 +12362,7 @@ impl WgpuSurface {
             msaa_supported: self.msaa_supported,
             wgsl,
             lit,
+            capture,
         };
         let verdict = std::sync::Arc::new(std::sync::OnceLock::new());
         let sink = verdict.clone();

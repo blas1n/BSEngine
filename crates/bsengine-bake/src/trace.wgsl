@@ -20,7 +20,9 @@ struct Node {
 // texture coordinates (`uv01.xy`, `uv01.zw`, `uv2_texture.xy`) and which
 // albedo texture they read (`uv2_texture.z`, -1 for none) and which
 // emissive map (`uv2_texture.w`, likewise), for a consumer that samples them
-// at a hit (`gpu_scene::GpuTri`).
+// at a hit (`gpu_scene::GpuTri`). `albedo` is the first corner's (the
+// material's times its vertex colour), `albedo1` and `albedo2` the others',
+// mixed where a ray lands.
 struct Tri {
     p0: vec4<f32>,
     p1: vec4<f32>,
@@ -30,6 +32,8 @@ struct Tri {
     emissive: vec4<f32>,
     uv01: vec4<f32>,
     uv2_texture: vec4<f32>,
+    albedo1: vec4<f32>,
+    albedo2: vec4<f32>,
 };
 
 // A component of exactly zero makes the slab test 0 * inf = NaN; a tiny

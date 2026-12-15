@@ -49,18 +49,15 @@ struct Surface {
     emissive: vec3<f32>,
 };
 // Triangle `tri`'s albedo and emission where the ray `o + t d` crosses it:
-// each factor times its texture at the hit's uv when it names one
-// (`uv2_texture.z` and `.w`, -1 for none). The uv from the corners' weights
+// the corners' albedos (each the material's times its vertex colour) mixed
+// by the hit's weights, and each factor times its texture at the hit's uv
+// when it names one (`uv2_texture.z` and `.w`, -1 for none). The weights
 // as Moller-Trumbore finds them -- the CPU tree's `Hit::b1`, `b2`. At the
 // top level: the samples average the footprint (`BakeTexture`).
 fn surface(tri: Tri, o: vec3<f32>, d: vec3<f32>) -> Surface {
-    var albedo = tri.albedo.xyz;
     var emissive = tri.emissive.xyz;
     let layer = tri.uv2_texture.z;
     let emissive_layer = tri.uv2_texture.w;
-    if layer < 0.0 && emissive_layer < 0.0 {
-        return Surface(albedo, emissive);
-    }
     let p0 = tri.p0.xyz;
     let e1 = tri.p1.xyz - p0;
     let e2 = tri.p2.xyz - p0;
@@ -72,7 +69,9 @@ fn surface(tri: Tri, o: vec3<f32>, d: vec3<f32>) -> Surface {
         let s = o - p0;
         b = vec2<f32>(dot(s, p) * inv, dot(d, cross(s, e1)) * inv);
     }
-    let uv = tri.uv01.xy * (1.0 - b.x - b.y) + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
+    let b0 = 1.0 - b.x - b.y;
+    var albedo = tri.albedo.xyz * b0 + tri.albedo1.xyz * b.x + tri.albedo2.xyz * b.y;
+    let uv = tri.uv01.xy * b0 + tri.uv01.zw * b.x + tri.uv2_texture.xy * b.y;
     if layer >= 0.0 {
         albedo = albedo * textureSampleLevel(
             textures, textures_sampler, uv, i32(layer + 0.5), 0.0).rgb;

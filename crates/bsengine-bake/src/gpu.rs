@@ -581,6 +581,7 @@ mod tests {
             uv: [glam::Vec2::ZERO; 3],
             texture: crate::NO_TEXTURE,
             emissive_texture: crate::NO_TEXTURE,
+            colors: [Vec3::ONE; 3],
         };
         [tri(0, 1, 2), tri(0, 2, 3)]
     }
@@ -1652,6 +1653,29 @@ fn cs_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
                     "glow {glow}: gpu {g} vs cpu {c}"
                 );
             }
+        }
+    }
+
+    /// The GPU mixes a hit's vertex colours as the CPU does: the same
+    /// colour under each receiver over the painted floor
+    /// (`crate::fixtures`).
+    #[test]
+    fn the_gpu_mixes_a_hits_vertex_colours_as_the_cpu_does() {
+        use crate::fixtures::*;
+        let tris = painted_floor();
+        let input = BakeInput {
+            triangles: &tris,
+            renderers: &renderers(2),
+            lights: &[],
+            sky: &Sky::Uniform(Vec3::ONE),
+            textures: &[],
+        };
+        let gpu = baker().bake(&input, &striped_settings());
+        let cpu = CpuBaker.bake(&input, &striped_settings());
+        let (left, right) = (mean_of(&gpu, 0), mean_of(&gpu, 1));
+        assert_painted(left, right);
+        for (g, c) in [(left, mean_of(&cpu, 0)), (right, mean_of(&cpu, 1))] {
+            assert!((g - c).length() < 0.03 * c.length(), "gpu {g} vs cpu {c}");
         }
     }
 }

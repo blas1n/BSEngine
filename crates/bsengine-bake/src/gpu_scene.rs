@@ -63,6 +63,8 @@ pub struct GpuTri {
     p1: [f32; 4],
     p2: [f32; 4],
     n: [f32; 4],
+    /// The first corner's albedo: the material's times its vertex colour
+    /// ([`BakeTriangle::colors`]); `albedo1` and `albedo2` the others'.
     albedo: [f32; 4],
     emissive: [f32; 4],
     /// The first two corners' `uv`.
@@ -72,6 +74,13 @@ pub struct GpuTri {
     /// small integer's bits -- or -1 for none, and the emissive map
     /// ([`BakeTriangle::emissive_texture`]) the same way.
     uv2_texture: [f32; 4],
+    /// The second and third corners' albedo, mixed with the first's where
+    /// a ray lands. At the end, so that every field before them is where
+    /// it was before vertex colours were interpolated: the refit's copy of
+    /// this layout (`realtime_gi`'s `REFIT_COMMON_WGSL`) rewrites corners
+    /// in place, and must match it to the byte.
+    albedo1: [f32; 4],
+    albedo2: [f32; 4],
 }
 
 /// One light: `kind` 0 directional (`a` = direction, `c` = colour), 1 point
@@ -194,7 +203,7 @@ impl GpuGeometry {
                     p1: v4(b),
                     p2: v4(c),
                     n: v4(n),
-                    albedo: v4(t.albedo),
+                    albedo: v4(t.albedo * t.colors[0]),
                     emissive: v4(t.emissive),
                     uv01: [t.uv[0].x, t.uv[0].y, t.uv[1].x, t.uv[1].y],
                     uv2_texture: [
@@ -203,6 +212,8 @@ impl GpuGeometry {
                         texture_value(t.texture),
                         texture_value(t.emissive_texture),
                     ],
+                    albedo1: v4(t.albedo * t.colors[1]),
+                    albedo2: v4(t.albedo * t.colors[2]),
                 }
             })
             .collect();

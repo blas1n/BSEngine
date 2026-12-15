@@ -75,8 +75,9 @@ pub struct StaticRow {
 /// an emissive map that is mostly black glowed over its whole surface.
 /// The mean is what a tracer gets where the texture has no layer
 /// ([`albedo_texture`]), and what the offline bake gets; the
-/// renderer's other multiplier, the vertex colour, is per triangle, so
-/// `world_triangles` multiplies it in (the mean of each triangle's three).
+/// renderer's other multiplier, the vertex colour, is per vertex, so
+/// `world_triangles` hands each triangle its corners' colours for a tracer
+/// to mix where a ray lands.
 fn surface_of(
     mat: Option<&Material>,
     splat: Option<&TerrainSplat>,

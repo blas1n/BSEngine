@@ -433,6 +433,7 @@ pub(crate) mod fixtures {
                 uv: [uv[a], uv[b], uv[c]],
                 texture: if glow { NO_TEXTURE } else { 0 },
                 emissive_texture: if glow { 0 } else { NO_TEXTURE },
+                colors: [Vec3::ONE; 3],
             });
         }
         for (renderer, x) in [(0, -2.0), (1, 2.0)] {
@@ -459,10 +460,93 @@ pub(crate) mod fixtures {
                     uv: [Vec2::ZERO; 3],
                     texture: NO_TEXTURE,
                     emissive_texture: NO_TEXTURE,
+                    colors: [Vec3::ONE; 3],
                 });
             }
         }
         out
+    }
+
+    /// A floor that is one triangle 32 m across, facing up (`NO_LIGHTMAP`,
+    /// traced only), of albedo 0.5 times its vertex colours: red at
+    /// (-16, 0, 16), green at (16, 0, 16), blue at (0, 0, -16). And two
+    /// 0.5 m receivers facing down at it from 0.5 m up: renderer 0 over
+    /// (-6, 0, 4), where the corners' weights are (1/2, 1/8, 3/8), and
+    /// renderer 1 over (6, 0, 4), where they are (1/8, 1/2, 3/8). The
+    /// floor's edges are 4 m from either, so the floor fills each one's
+    /// view to within 7 degrees of the horizon.
+    ///
+    /// One triangle, so that any colour of the triangle's own -- the mean
+    /// of its corners, as before, or one corner's -- is the same under
+    /// both receivers: only colours mixed where the rays land tell them
+    /// apart. And the colours vary linearly across it, so what a receiver
+    /// sees of them, the floor's colour averaged over its view, is the
+    /// colour right under it.
+    pub(crate) fn painted_floor() -> Vec<BakeTriangle> {
+        let mut out = vec![BakeTriangle {
+            positions: [
+                Vec3::new(-16.0, 0.0, 16.0),
+                Vec3::new(16.0, 0.0, 16.0),
+                Vec3::new(0.0, 0.0, -16.0),
+            ],
+            normals: [Vec3::Y; 3],
+            uv2: [Vec2::ZERO; 3],
+            albedo: Vec3::splat(0.5),
+            emissive: Vec3::ZERO,
+            renderer: NO_LIGHTMAP,
+            uv: [Vec2::ZERO; 3],
+            texture: NO_TEXTURE,
+            emissive_texture: NO_TEXTURE,
+            colors: [Vec3::X, Vec3::Y, Vec3::Z],
+        }];
+        for (renderer, x) in [(0, -6.0), (1, 6.0)] {
+            let q = [
+                Vec3::new(x - 0.25, 0.5, 3.75),
+                Vec3::new(x + 0.25, 0.5, 3.75),
+                Vec3::new(x + 0.25, 0.5, 4.25),
+                Vec3::new(x - 0.25, 0.5, 4.25),
+            ];
+            let uv2 = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+            ];
+            for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+                out.push(BakeTriangle {
+                    positions: [q[a], q[b], q[c]],
+                    normals: [Vec3::NEG_Y; 3],
+                    uv2: [uv2[a], uv2[b], uv2[c]],
+                    albedo: Vec3::splat(0.5),
+                    emissive: Vec3::ZERO,
+                    renderer,
+                    uv: [Vec2::ZERO; 3],
+                    texture: NO_TEXTURE,
+                    emissive_texture: NO_TEXTURE,
+                    colors: [Vec3::ONE; 3],
+                });
+            }
+        }
+        out
+    }
+
+    /// Each receiver of [`painted_floor`], baked under a white sky of 1,
+    /// sees the floor's colour right under it: 0.5 of the sky times the
+    /// corners mixed by the weights there -- `(left, right)` being
+    /// renderers 0 and 1. Measured: 8% under it, the sky the receiver and
+    /// the floor's far edges take; the corners' mean would give both
+    /// receivers (1/12, 1/12, 1/12).
+    pub(crate) fn assert_painted(left: Vec3, right: Vec3) {
+        for (got, want) in [
+            (left, Vec3::new(0.5, 0.125, 0.375)),
+            (right, Vec3::new(0.125, 0.5, 0.375)),
+        ] {
+            let want = want * 0.5;
+            assert!(
+                (got - want).abs().max_element() < 0.1 * want.max_element(),
+                "{got} vs {want}: the floor's colour where the rays land"
+            );
+        }
     }
 
     /// The lights [`striped_floor`] is baked with: none for the glowing
@@ -556,6 +640,7 @@ mod tests {
             uv: [glam::Vec2::ZERO; 3],
             texture: crate::NO_TEXTURE,
             emissive_texture: crate::NO_TEXTURE,
+            colors: [Vec3::ONE; 3],
         };
         [tri(0, 1, 2), tri(0, 2, 3)]
     }
@@ -789,5 +874,29 @@ mod tests {
             );
             assert_striped(mean_of(&out, 0), mean_of(&out, 1), glow);
         }
+    }
+
+    /// Where a ray lands on a painted triangle, the bake mixes its corners'
+    /// vertex colours there, as the mesh shader interpolates them: each
+    /// receiver over the one-triangle floor takes the colour under it,
+    /// reddish on the left and greenish on the right. Before, the triangle
+    /// carried the mean of its corners, and both took the same grey.
+    #[test]
+    fn a_ray_reads_the_vertex_colours_where_it_lands() {
+        use fixtures::*;
+        let tris = painted_floor();
+        let out = CpuBaker.bake(
+            &BakeInput {
+                triangles: &tris,
+                renderers: &[RendererInfo {
+                    resolution_scale: 1.0,
+                }; 2],
+                lights: &[],
+                sky: &Sky::Uniform(Vec3::ONE),
+                textures: &[],
+            },
+            &striped_settings(),
+        );
+        assert_painted(mean_of(&out, 0), mean_of(&out, 1));
     }
 }

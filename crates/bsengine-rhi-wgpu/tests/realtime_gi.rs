@@ -1389,6 +1389,91 @@ fn a_floors_vertex_colour_is_the_colour_it_bounces() {
     }
 }
 
+/// Where a ray lands on a painted triangle is the colour it brings back:
+/// the corners' vertex colours mixed there, as the mesh shader interpolates
+/// them. The floor is one triangle 32 m across, red at (-16, 0, 16), green
+/// at (16, 0, 16) and blue at (0, 0, -16); the probes over (-6, 0, 4) and
+/// (6, 0, 4) see the colour right under them -- the corners weighted
+/// (1/2, 1/8, 3/8) and (1/8, 1/2, 3/8), the colours varying linearly so
+/// that the floor averaged over a probe's view is the colour under it. One
+/// triangle, so that a colour of the triangle's own -- its corners' mean,
+/// as before, or one corner's -- would light both probes alike.
+///
+/// The moving floor is built 50 units off along -x and placed back by its
+/// model, so its colours are found only through the ray in the mesh's own
+/// space; and its material is the instance's, multiplied in after.
+#[test]
+fn a_painted_floor_bounces_its_vertex_colours_where_each_ray_lands() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let lit = rho * (sun / std::f32::consts::PI + sky);
+    for moving in [false, true] {
+        let mut s = GiScene::sun_overhead(sun, sky);
+        let off = if moving {
+            Vec3::new(-50.0, 0.0, 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        let vertices: Vec<Vertex> = [
+            (Vec3::new(-16.0, 0.0, 16.0), [1.0, 0.0, 0.0]),
+            (Vec3::new(16.0, 0.0, 16.0), [0.0, 1.0, 0.0]),
+            (Vec3::new(0.0, 0.0, -16.0), [0.0, 0.0, 1.0]),
+        ]
+        .map(|(p, color)| Vertex {
+            position: (p + off).to_array(),
+            color,
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            uv2: [0.0, 0.0],
+            tangent: [0.0; 4],
+        })
+        .to_vec();
+        // Facing up: counter-clockwise seen from above.
+        let indices = [0, 1, 2];
+        if moving {
+            s.add_dynamic_mesh(&vertices, &indices, Vec3::splat(rho), Vec3::ZERO);
+            s.dynamics.last_mut().unwrap().model = Mat4::from_translation(-off);
+        } else {
+            let mesh_id = s.scene.registry.register(&vertices, &indices);
+            s.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
+                mesh_id,
+                model: Mat4::IDENTITY,
+                albedo: Vec3::splat(rho),
+                emissive: Vec3::ZERO,
+                texture: None,
+                emissive_map: None,
+            });
+        }
+        // Probes 0 and 1: the volume's first row, at x = -6 and x = +6.
+        let volume = ProbeVolumeParams {
+            origin: Vec3::new(-6.0, 0.5, 4.0),
+            extent: Vec3::new(12.0, 1.0, 1.0),
+            resolution: [2, 2, 2],
+        };
+        let input = s.input(volume, 0.0, 1 << 20);
+        s.run(&input, 6);
+        if moving {
+            assert_eq!(
+                s.scene.surface.realtime_gi_instances(),
+                1,
+                "premise: traced as an instance"
+            );
+        }
+        for (probe, weights) in [
+            (0, Vec3::new(0.5, 0.125, 0.375)),
+            (1, Vec3::new(0.125, 0.5, 0.375)),
+        ] {
+            let got = s.irradiance(probe, Vec3::NEG_Y);
+            // Measured within 1%; the corners' mean would give both probes
+            // a third of `lit` in each channel.
+            let want = lit * weights;
+            assert!(
+                (got - want).abs().max_element() < 0.05 * want.max_element(),
+                "moving: {moving}: probe {probe} sees the colour under it: {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// One mesh drawn by two moving entities is one tree, read back once, and
 /// each entity bounces its own material: the floor quad below glowing 2, the
 /// same quad above as a ceiling glowing 1. The triangles are shared; the
@@ -2313,6 +2398,7 @@ fn furnace_room_triangles() -> Vec<bsengine_bake::BakeTriangle> {
                 uv: [glam::Vec2::ZERO; 3],
                 texture: bsengine_bake::NO_TEXTURE,
                 emissive_texture: bsengine_bake::NO_TEXTURE,
+                colors: [glam::Vec3::ONE; 3],
             });
         }
     }

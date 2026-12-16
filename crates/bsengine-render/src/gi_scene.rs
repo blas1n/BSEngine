@@ -16,10 +16,11 @@
 use bevy_ecs::prelude::{Entity, Without, World};
 use bsengine_bake::{BakeLight, BakeTriangle, Contribution, Sky};
 use bsengine_core::{
-    DirectionalLight, ExcludeFromGi, GlobalTransform, LightBakeMode, LightmapStatic, Material,
-    PointLight, RectLight, SkyboxPath, SpotLight, Transform, Visible,
+    CustomShader, DirectionalLight, ExcludeFromGi, GlobalTransform, LightBakeMode, LightmapStatic,
+    Material, PointLight, RectLight, SkyboxPath, SpotLight, Transform, Visible,
 };
-use bsengine_rhi_wgpu::realtime_gi::{GiAlbedoSource, GiSplat};
+use bsengine_rhi_wgpu::realtime_gi::{GiAlbedoSource, GiLit, GiSplat};
+use bsengine_rhi_wgpu::WgpuSurfaceResource;
 use glam::{Mat3, Mat4, Vec3};
 
 use crate::components::TerrainSplat;
@@ -116,9 +117,16 @@ fn surface_of(
 /// the terrain draws them) and white, the terrain's base and vertex colour.
 /// Before the chunk's mix was drawn, a chunk had none, and bounced one
 /// colour for the whole of it: its layers' means mixed by its mean weights.
+///
+/// A renderer drawn by a lit custom shader is that shader's `surface`
+/// ([`lit_surface`]): its albedo drawn into the renderer's uvs
+/// ([`GiAlbedoSource::Lit`]), times white -- the base colour is in what the
+/// surface returns. Before this it bounced its `Material`, which is not what
+/// it is drawn as: a panel the shader turns green lit the room red.
 fn albedo_texture(
     mat: Option<&Material>,
     splat: Option<&TerrainSplat>,
+    lit: Option<GiLit>,
 ) -> Option<(GiAlbedoSource, Vec3)> {
     if let Some(splat) = splat {
         return Some((
@@ -129,8 +137,36 @@ fn albedo_texture(
             Vec3::ONE,
         ));
     }
+    if let Some(lit) = lit {
+        return Some((GiAlbedoSource::Lit(lit), Vec3::ONE));
+    }
     let m = mat?;
     Some((GiAlbedoSource::Texture(m.texture_id?), *m.base_color))
+}
+
+/// The lit custom shader `entity` is drawn with, as GI reads it: its
+/// shader, and the material its draw call binds (`plugin::material_params`,
+/// the conversion the draw call makes). `None` for none, an unlit shader,
+/// or one the surface cannot draw a layer of yet
+/// (`WgpuSurface::lit_shader_has_gi_albedo`: compiling still, or a
+/// `surface` its capture module refuses) -- the renderer is then its
+/// `Material` to GI, texture layer and all, as before, rather than a
+/// source with no layer while it waits. Without a surface (a headless bake
+/// with no renderer), none.
+fn lit_surface(
+    entity: Entity,
+    shader: Option<&CustomShader>,
+    mat: Option<&Material>,
+    surface: Option<&WgpuSurfaceResource>,
+    cache: Option<&TextureCache>,
+) -> Option<GiLit> {
+    let path = &shader?.path;
+    surface?.0.lit_shader_has_gi_albedo(path).then(|| GiLit {
+        shader: bsengine_rhi_wgpu::realtime_gi::lit_shader_key(path),
+        entity: entity.to_bits(),
+        texture: mat.and_then(|m| m.texture_id),
+        material: crate::plugin::material_params(mat, cache),
+    })
 }
 
 /// The emissive map a tracer samples where a ray meets the renderer, and
@@ -165,13 +201,16 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
         Option<&GlobalTransform>,
         Option<&Material>,
         Option<&TerrainSplat>,
+        Option<&CustomShader>,
     )>();
     let cache = world.get_resource::<TextureCache>();
+    let surface = world.get_resource::<WgpuSurfaceResource>();
     q.iter(world)
-        .map(|(entity, s, mesh, t, gt, mat, splat)| {
+        .map(|(entity, s, mesh, t, gt, mat, splat, shader)| {
             let (albedo, emissive) = surface_of(mat, splat, cache);
+            let lit = lit_surface(entity, shader, mat, surface, cache);
             StaticRow {
-                texture: albedo_texture(mat, splat),
+                texture: albedo_texture(mat, splat, lit),
                 emissive_map: emissive_map(mat, splat, cache),
                 entity,
                 mesh_id: mesh.mesh_id,
@@ -214,7 +253,7 @@ pub fn terrain_rows(world: &mut World) -> Vec<StaticRow> {
         .map(|(entity, mesh, t, gt, splat)| {
             let (albedo, emissive) = surface_of(None, Some(splat), cache);
             StaticRow {
-                texture: albedo_texture(None, Some(splat)),
+                texture: albedo_texture(None, Some(splat), None),
                 emissive_map: None,
                 entity,
                 mesh_id: mesh.mesh_id,
@@ -253,20 +292,24 @@ pub struct DynamicRow {
 /// a bake cannot follow a moving thing.)
 pub fn dynamic_rows(world: &mut World) -> Vec<DynamicRow> {
     let mut q = world.query_filtered::<(
+        Entity,
         &crate::MeshRenderer,
         &Transform,
         Option<&GlobalTransform>,
         Option<&Material>,
         Option<&TerrainSplat>,
+        Option<&CustomShader>,
         Option<&Visible>,
     ), (Without<LightmapStatic>, Without<ExcludeFromGi>)>();
     let cache = world.get_resource::<TextureCache>();
+    let surface = world.get_resource::<WgpuSurfaceResource>();
     q.iter(world)
         .filter(|(.., vis)| vis.map(|v| v.is_visible).unwrap_or(true))
-        .map(|(mesh, t, gt, mat, splat, _)| {
+        .map(|(entity, mesh, t, gt, mat, splat, shader, _)| {
             let (albedo, emissive) = surface_of(mat, splat, cache);
+            let lit = lit_surface(entity, shader, mat, surface, cache);
             DynamicRow {
-                texture: albedo_texture(mat, splat),
+                texture: albedo_texture(mat, splat, lit),
                 emissive_map: emissive_map(mat, splat, cache),
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
@@ -454,6 +497,99 @@ pub fn sky(path: Option<&str>, ambient: Vec3) -> Sky {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A renderer drawn by a lit custom shader is that shader's surface to
+    /// GI ([`GiAlbedoSource::Lit`]) once the surface can draw its layer --
+    /// its shader, its entity, and the material its draw call binds, times
+    /// white -- static or moving. Until then, and for an unlit shader, it
+    /// is its `Material`, texture layer and all, as every custom-shaded
+    /// renderer was before: a source naming a shader still compiling would
+    /// have no layer, and bounce its mean while it waited.
+    #[test]
+    fn a_lit_shaders_renderer_is_its_surface_once_the_shader_can_be_drawn() {
+        let lit_path = "shaders/lit.wgsl";
+        let unlit_path = "shaders/unlit.wgsl";
+        let mut surface = bsengine_rhi_wgpu::surface::WgpuSurface::offscreen_for_testing(16, 16)
+            .expect("these tests need an adapter; a skip would look like a pass");
+        surface
+            .compile_and_store_shader(
+                lit_path,
+                "// bsengine: lit\n\
+                 fn surface(in: VertOut) -> Surface {\n\
+                 \x20   return material_surface(in);\n\
+                 }\n",
+            )
+            .expect("valid");
+        surface
+            .compile_and_store_shader(
+                unlit_path,
+                "struct VsOut { @builtin(position) pos: vec4<f32> };\n\
+                 @vertex fn vs_main(@location(0) p: vec3<f32>) -> VsOut { return VsOut(vec4<f32>(p, 1.0)); }\n\
+                 @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n",
+            )
+            .expect("valid");
+        for (path, verdict) in surface.finish_custom_shaders() {
+            verdict.unwrap_or_else(|e| panic!("premise: '{path}' compiled: {e}"));
+        }
+        assert!(surface.lit_shader_has_gi_albedo(lit_path), "premise");
+        assert!(!surface.lit_shader_has_gi_albedo(unlit_path), "premise");
+        let mut world = World::new();
+        world.insert_resource(WgpuSurfaceResource(surface));
+        let material = Material {
+            base_color: Vec3::new(0.2, 0.4, 0.6).into(),
+            roughness: 0.7,
+            texture_id: Some(7),
+            ..Default::default()
+        };
+        let mut spawn = |path: &str, statik: bool| {
+            let mut e = world.spawn((
+                crate::MeshRenderer { mesh_id: 3 },
+                Transform::default(),
+                material.clone(),
+                CustomShader { path: path.into() },
+            ));
+            if statik {
+                e.insert(LightmapStatic::default());
+            }
+            e.id()
+        };
+        let entities: Vec<(Entity, &str, bool)> = [
+            (lit_path, false),
+            (lit_path, true),
+            (unlit_path, false),
+            ("shaders/still_compiling.wgsl", false),
+        ]
+        .into_iter()
+        .map(|(path, statik)| (spawn(path, statik), path, statik))
+        .collect();
+        let statics = static_rows(&mut world);
+        let dynamics = dynamic_rows(&mut world);
+        assert_eq!((statics.len(), dynamics.len()), (1, 3), "premise");
+        let as_material = Some((GiAlbedoSource::Texture(7), Vec3::new(0.2, 0.4, 0.6)));
+        // Rows come in entity order, the static one in its own list.
+        let mut moving = dynamics.iter();
+        for (entity, path, statik) in entities {
+            let texture = if statik {
+                statics[0].texture
+            } else {
+                moving.next().expect("a row per moving entity").texture
+            };
+            let want = if path == lit_path {
+                Some((
+                    GiAlbedoSource::Lit(GiLit {
+                        shader: bsengine_rhi_wgpu::realtime_gi::lit_shader_key(lit_path),
+                        entity: entity.to_bits(),
+                        texture: Some(7),
+                        material: crate::plugin::material_params(Some(&material), None),
+                    }),
+                    Vec3::ONE,
+                ))
+            } else {
+                as_material
+            };
+            assert_eq!(texture, want, "'{path}', static: {statik}");
+        }
+    }
 
     /// A rect light's shape reaches the bake and the realtime GI: the tube
     /// and the panel in one world come out as one of each, with the axes

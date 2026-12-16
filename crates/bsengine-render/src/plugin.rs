@@ -45,6 +45,41 @@ fn sphere_visible_in_frustum(view_proj: Mat4, world_center: Vec3, world_radius: 
     true
 }
 
+/// What a renderer's draw call binds of its `Material` -- the factors and the
+/// maps' registry ids, no lightmap (the caller's) -- or the defaults without
+/// one. The one conversion the draw calls and a lit custom shader's GI layer
+/// (`gi_scene`, `GiAlbedoSource::Lit`) both make, so the layer is drawn with
+/// the material the screen draws with.
+pub(crate) fn material_params(
+    mat: Option<&Material>,
+    cache: Option<&crate::texture_cache::TextureCache>,
+) -> MaterialParams {
+    mat.map(|m| MaterialParams {
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emissive: *m.emissive,
+        base_color: *m.base_color,
+        opacity: m.opacity,
+        lightmap: None,
+        // The linear copy, once it is on the GPU: until then the
+        // draw shades with its vertex normal.
+        normal_texture: (!m.normal_map.is_empty())
+            .then(|| cache?.id_for_data(&m.normal_map))
+            .flatten(),
+        normal_scale: m.normal_scale,
+        // Data, like the normal map.
+        orm_texture: (!m.orm_map.is_empty())
+            .then(|| cache?.id_for_data(&m.orm_map))
+            .flatten(),
+        occlusion_strength: m.occlusion_strength,
+        // Colour, like the albedo.
+        emissive_texture: (!m.emissive_map.is_empty())
+            .then(|| cache?.id_for(&m.emissive_map))
+            .flatten(),
+    })
+    .unwrap_or_default()
+}
+
 /// Whether a light's direct light is in the lightmaps, so that lightmapped
 /// draws skip it (`LightBakeMode::Baked`). The one place the four light kinds
 /// ask, so they cannot disagree about which mode that is.
@@ -1350,31 +1385,7 @@ fn render_frame(
                 mr.mesh_id
             };
             let tex_id = mat.and_then(|m| m.texture_id);
-            let mut mat_params = mat
-                .map(|m| MaterialParams {
-                    metallic: m.metallic,
-                    roughness: m.roughness,
-                    emissive: *m.emissive,
-                    base_color: *m.base_color,
-                    opacity: m.opacity,
-                    lightmap: None,
-                    // The linear copy, once it is on the GPU: until then the
-                    // draw shades with its vertex normal.
-                    normal_texture: (!m.normal_map.is_empty())
-                        .then(|| cache_for_lightmaps?.id_for_data(&m.normal_map))
-                        .flatten(),
-                    normal_scale: m.normal_scale,
-                    // Data, like the normal map.
-                    orm_texture: (!m.orm_map.is_empty())
-                        .then(|| cache_for_lightmaps?.id_for_data(&m.orm_map))
-                        .flatten(),
-                    occlusion_strength: m.occlusion_strength,
-                    // Colour, like the albedo.
-                    emissive_texture: (!m.emissive_map.is_empty())
-                        .then(|| cache_for_lightmaps?.id_for(&m.emissive_map))
-                        .flatten(),
-                })
-                .unwrap_or_default();
+            let mut mat_params = material_params(mat, cache_for_lightmaps);
             // The baked lightmap, once its texture is on the GPU; see
             // `lightmap_params` for the cases that mean none.
             mat_params.lightmap =

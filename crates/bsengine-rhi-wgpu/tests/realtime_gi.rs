@@ -5115,3 +5115,401 @@ fn a_texture_that_is_albedo_and_emissive_map_is_one_layer() {
     let below = s.irradiance(0, Vec3::NEG_Y).x;
     assert!((below - 1.0).abs() < 0.05, "the floor's emission: {below}");
 }
+
+// ---- lit custom shaders ---------------------------------------------------
+
+/// Compiles `wgsl` as the custom shader at `path`, waiting for the device's
+/// verdict, which must be an acceptance.
+fn compile_shader(s: &mut GiScene, path: &str, wgsl: &str) {
+    s.scene
+        .surface
+        .compile_and_store_shader(path, wgsl)
+        .expect("the WGSL is valid");
+    for (p, verdict) in s.scene.surface.finish_custom_shaders() {
+        verdict.unwrap_or_else(|e| panic!("premise: '{p}' compiled: {e}"));
+    }
+}
+
+/// A lit custom shader whose albedo is `left` where the world's x < 0 and
+/// `right` past it -- whatever its `Material` says -- and is otherwise the
+/// material's surface.
+fn halves_shader(left: [f32; 3], right: [f32; 3]) -> String {
+    let v = |c: [f32; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", c[0], c[1], c[2]);
+    format!(
+        "// bsengine: lit\n\
+         fn surface(in: VertOut) -> Surface {{\n\
+         \x20   var s = material_surface(in);\n\
+         \x20   s.albedo = select({}, {}, in.world_pos.x > 0.0);\n\
+         \x20   return s;\n\
+         }}\n",
+        v(left),
+        v(right)
+    )
+}
+
+/// A lit custom shader that is its material's surface and nothing else.
+const MATERIAL_SHADER: &str = "// bsengine: lit\n\
+    fn surface(in: VertOut) -> Surface {\n\
+    \x20   return material_surface(in);\n\
+    }\n";
+
+/// What a renderer drawn by the lit custom shader at `path` gives the
+/// realtime GI: the shader's surface, drawn with `material` and `texture`.
+fn lit_texture(
+    path: &str,
+    entity: u64,
+    texture: Option<u64>,
+    base_color: Vec3,
+) -> bsengine_rhi_wgpu::realtime_gi::GiTexture {
+    bsengine_rhi_wgpu::realtime_gi::GiTexture {
+        source: bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Lit(
+            bsengine_rhi_wgpu::realtime_gi::GiLit {
+                shader: bsengine_rhi_wgpu::realtime_gi::lit_shader_key(path),
+                entity,
+                texture,
+                material: MaterialParams {
+                    base_color,
+                    roughness: 1.0,
+                    ..MaterialParams::default()
+                },
+            },
+        ),
+        // The surface's albedo is the whole colour.
+        albedo: Vec3::ONE,
+    }
+}
+
+impl GiScene {
+    /// A quad drawn by a lit custom shader (`texture`, [`lit_texture`]),
+    /// static or moving, its `uv` running 0..1 from the first corner along
+    /// each side; `mean` is the colour it bounces where it has no layer.
+    fn add_lit(
+        &mut self,
+        corners: [Vec3; 4],
+        model: Mat4,
+        moving: bool,
+        texture: bsengine_rhi_wgpu::realtime_gi::GiTexture,
+        mean: Vec3,
+    ) {
+        let mesh_id = self.scene.push_quad_uv(corners);
+        if moving {
+            self.dynamics
+                .push(bsengine_rhi_wgpu::realtime_gi::GiDynamic {
+                    mesh_id,
+                    model,
+                    albedo: mean,
+                    emissive: Vec3::ZERO,
+                    texture: Some(texture),
+                    emissive_map: None,
+                });
+        } else {
+            self.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
+                mesh_id,
+                model,
+                albedo: mean,
+                emissive: Vec3::ZERO,
+                texture: Some(texture),
+                emissive_map: None,
+            });
+        }
+    }
+}
+
+/// A floor drawn by a lit custom shader bounces the shader's surface where
+/// each ray lands -- red under the probe at x = -1, green under the one at
+/// x = +1 -- not its `Material`, which is blue (and is the mean it bounces
+/// where it has no layer, so any blue here means the layer was not read).
+/// Before the layer, a custom-shaded renderer bounced its material.
+///
+/// The surface picks its colour by the world position, so the layer has
+/// to be drawn where the renderer is: the moving floor is built 50 units
+/// off along -x and placed back by its model, and drawn without the model
+/// it would be red under both probes.
+#[test]
+fn a_lit_custom_shaders_floor_bounces_its_surface_where_each_ray_lands() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let blue = Vec3::new(0.0, 0.0, 0.5);
+    for moving in [false, true] {
+        let mut s = GiScene::sun_overhead(sun, sky);
+        let path = "shaders/halves.wgsl";
+        compile_shader(
+            &mut s,
+            path,
+            &halves_shader([0.5, 0.0, 0.0], [0.0, 0.5, 0.0]),
+        );
+        assert!(
+            s.scene.surface.lit_shader_has_gi_albedo(path),
+            "premise: the shader can draw a GI layer"
+        );
+        let off = Vec3::new(-50.0, 0.0, 0.0);
+        let (corners, model) = if moving {
+            (floor_quad().map(|p| p + off), Mat4::from_translation(-off))
+        } else {
+            (floor_quad(), Mat4::IDENTITY)
+        };
+        s.add_lit(
+            corners,
+            model,
+            moving,
+            lit_texture(path, 1, None, blue),
+            blue,
+        );
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        let stats = s.scene.surface.gi_albedo_stats();
+        assert_eq!(
+            (stats.live, stats.lits_drawn),
+            (1, 1),
+            "premise: one layer, drawn once"
+        );
+        let (left, right) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+        assert!(
+            left.x > 3.0 * left.y.max(left.z) && right.y > 3.0 * right.x.max(right.z),
+            "moving: {moving}: red under the left probe, green under the right: {left}, {right}"
+        );
+    }
+}
+
+/// A lit renderer's layer is drawn with its own material -- the base colour
+/// (group 1) and the albedo texture (group 3) its draw call binds -- so a
+/// surface that is its material bounces `base colour * texel` at the closed
+/// form of `a_one_colour_texture_bounces_its_colour_times_the_factor`.
+/// Nothing draws the floor on screen here (the GI traces the statics), so
+/// its material group is built for the layer alone: without it the layer
+/// would bind the default group's white texture, and bounce the factor.
+#[test]
+fn a_lit_layer_is_drawn_with_the_renderers_material() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let orange = [255, 128, 0];
+    let texel = Vec3::new(
+        srgb_to_linear(orange[0]),
+        srgb_to_linear(orange[1]),
+        srgb_to_linear(orange[2]),
+    );
+    let want = rho * texel * (sun / std::f32::consts::PI + sky);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let path = "shaders/material.wgsl";
+    compile_shader(&mut s, path, MATERIAL_SHADER);
+    let texture = halves_texture(&mut s, orange, orange);
+    let blue = Vec3::new(0.0, 0.0, rho);
+    s.add_lit(
+        floor_quad(),
+        Mat4::IDENTITY,
+        false,
+        lit_texture(path, 1, Some(texture), Vec3::splat(rho)),
+        blue,
+    );
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    assert_eq!(
+        s.scene.surface.gi_albedo_stats().lits_drawn,
+        1,
+        "premise: the layer was drawn"
+    );
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        (below.x - want.x).abs() < want.x * 0.03
+            && (below.y - want.y).abs() < want.y * 0.03
+            && below.z < want.x * 0.03,
+        "the floor bounces its base colour times its texture's orange: {below} vs {want}"
+    );
+}
+
+/// The vertex colour is in the bounce once. A tracer multiplies every hit
+/// by the triangle's vertex colour, as the mesh shader multiplies every
+/// texel (`hit_surface`); the layer is drawn with white in its place, so a
+/// surface that multiplies `in.col` itself -- `material_surface` does --
+/// does not have it twice. A floor whose vertices are half grey, its
+/// material white, bounces half the light: drawn with the vertex colour,
+/// the layer would make it a quarter.
+#[test]
+fn a_lit_layer_leaves_the_vertex_colour_to_the_tracer() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let want = 0.5 * (sun / std::f32::consts::PI + sky);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let path = "shaders/material.wgsl";
+    compile_shader(&mut s, path, MATERIAL_SHADER);
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let vertices: Vec<Vertex> = floor_quad()
+        .iter()
+        .zip(uvs)
+        .map(|(p, uv)| Vertex {
+            position: p.to_array(),
+            color: [0.5; 3],
+            normal: [0.0, 1.0, 0.0],
+            uv,
+            uv2: [0.0, 0.0],
+            tangent: [0.0; 4],
+        })
+        .collect();
+    let mesh_id = s.scene.registry.register(&vertices, &[0, 1, 2, 0, 2, 3]);
+    s.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
+        mesh_id,
+        model: Mat4::IDENTITY,
+        albedo: Vec3::ZERO,
+        emissive: Vec3::ZERO,
+        texture: Some(lit_texture(path, 1, None, Vec3::ONE)),
+        emissive_map: None,
+    });
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    assert_eq!(
+        s.scene.surface.gi_albedo_stats().lits_drawn,
+        1,
+        "premise: the layer was drawn"
+    );
+    let below = s.irradiance(0, Vec3::NEG_Y).x;
+    assert!(
+        (below - want).abs() < want * 0.03,
+        "the floor's half-grey vertices halve its bounce, once: {below} vs {want}"
+    );
+}
+
+/// A layer is drawn again when its shader is: the same path compiled again
+/// with other colours (a hot reload) is a new compile, and the floor then
+/// bounces the new surface. Kept, the layer would go on bouncing the old one
+/// for as long as the renderer stood there.
+#[test]
+fn a_lit_layer_is_drawn_again_when_its_shader_is() {
+    let (sky, sun) = (0.2f32, 3.0f32);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let path = "shaders/reloaded.wgsl";
+    let red = [0.5, 0.0, 0.0];
+    let green = [0.0, 0.5, 0.0];
+    compile_shader(&mut s, path, &halves_shader(red, red));
+    s.add_lit(
+        floor_quad(),
+        Mat4::IDENTITY,
+        false,
+        lit_texture(path, 1, None, Vec3::ONE),
+        Vec3::ZERO,
+    );
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let before = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        before.x > 3.0 * before.y,
+        "premise: the first compile bounces red: {before}"
+    );
+    compile_shader(&mut s, path, &halves_shader(green, green));
+    s.run(&input, 6);
+    let stats = s.scene.surface.gi_albedo_stats();
+    assert_eq!(
+        (stats.live, stats.lits_drawn),
+        (1, 2),
+        "the one layer, drawn again"
+    );
+    let after = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        after.y > 3.0 * after.x,
+        "the reloaded shader's green: {after}"
+    );
+}
+
+/// A lit source whose shader the surface cannot draw a layer of has none,
+/// and bounces the renderer's mean, as a texture not on the GPU does: a
+/// shader never compiled, an unlit one (which writes a final colour, with
+/// no albedo to tell from its light), and a lit one whose `surface` names
+/// what only the opaque pass has (`fragment_velocity`), which the capture's
+/// module -- the layer's too -- cannot compile. `gi_scene` names a lit
+/// source only once `lit_shader_has_gi_albedo` says yes, so these are the
+/// cases it is asked about.
+#[test]
+fn a_lit_source_the_surface_cannot_draw_bounces_the_renderers_mean() {
+    let (sky, rho, sun) = (0.2f32, 0.5f32, 3.0f32);
+    let blue = Vec3::new(0.0, 0.0, rho);
+    let mut s = GiScene::sun_overhead(sun, sky);
+    let unlit = "shaders/unlit.wgsl";
+    compile_shader(
+        &mut s,
+        unlit,
+        "struct VsOut { @builtin(position) pos: vec4<f32> };\n\
+         @vertex fn vs_main(@location(0) p: vec3<f32>) -> VsOut { return VsOut(vec4<f32>(p, 1.0)); }\n\
+         @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }\n",
+    );
+    let velocity = "shaders/velocity.wgsl";
+    compile_shader(
+        &mut s,
+        velocity,
+        "// bsengine: lit\n\
+         fn surface(in: VertOut) -> Surface {\n\
+         \x20   var s = material_surface(in);\n\
+         \x20   s.albedo = vec3<f32>(0.0, 0.5, 0.0) + vec3<f32>(0.0 * fragment_velocity(in).x);\n\
+         \x20   return s;\n\
+         }\n",
+    );
+    for path in [unlit, velocity] {
+        assert!(
+            s.scene.surface.has_custom_shader(path),
+            "premise: '{path}' compiled"
+        );
+        assert!(
+            !s.scene.surface.lit_shader_has_gi_albedo(path),
+            "'{path}' has no GI layer to draw"
+        );
+    }
+    for (i, path) in ["shaders/never.wgsl", unlit, velocity]
+        .into_iter()
+        .enumerate()
+    {
+        s.add_lit(
+            floor_quad(),
+            Mat4::IDENTITY,
+            false,
+            lit_texture(path, i as u64, None, Vec3::new(0.0, rho, 0.0)),
+            blue,
+        );
+    }
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    assert_eq!(s.scene.surface.gi_albedo_stats().live, 0, "no layer");
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        below.z > 3.0 * below.x.max(below.y),
+        "the renderers' blue mean: {below}"
+    );
+}
+
+/// The bake reads a lit renderer's layer as the realtime GI draws it: the
+/// surface's own `read_back_gi_layers` gives the floor's halves, red and
+/// green, where `gi_albedo::read_back_layers` -- with no surface to draw
+/// the shader with -- gives it no layer at all (and the floor would bake
+/// with its mean).
+#[test]
+fn the_bake_reads_a_lit_layer_as_the_realtime_gi_draws_it() {
+    let mut s = GiScene::new(Vec3::ZERO);
+    let path = "shaders/halves.wgsl";
+    compile_shader(
+        &mut s,
+        path,
+        &halves_shader([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    );
+    let mesh_id = s.scene.push_quad_uv(floor_quad());
+    let source = bsengine_rhi_wgpu::gi_albedo::LayerSource {
+        source: lit_texture(path, 1, None, Vec3::ONE).source,
+        mesh_id,
+        model: Mat4::IDENTITY,
+    };
+    let (device, queue) = (s.scene.surface.device_arc(), s.scene.surface.queue_arc());
+    let (_, without) = bsengine_rhi_wgpu::gi_albedo::read_back_layers(
+        &device,
+        &queue,
+        &s.scene.textures,
+        &s.scene.registry,
+        &[source],
+    );
+    assert_eq!(without, vec![None], "no surface, no layer");
+    let (layers, indices) =
+        s.scene
+            .surface
+            .read_back_gi_layers(&s.scene.textures, &s.scene.registry, &[source]);
+    assert_eq!(indices, vec![Some(0)], "the floor's layer");
+    let layer = &layers[0];
+    let size = layer.width;
+    let at = |u: f32| layer.texels[((size / 2) * size + (u * size as f32) as u32) as usize];
+    let (left, right) = (at(0.25), at(0.75));
+    assert!(
+        left[0] > 200 && left[1] < 20 && right[1] > 200 && right[0] < 20,
+        "red where x < 0, green past it: {left:?}, {right:?}"
+    );
+}

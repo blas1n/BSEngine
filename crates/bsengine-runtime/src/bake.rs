@@ -383,7 +383,8 @@ struct Gathered {
 }
 
 /// The layers a row's surface is read from where a ray lands: its albedo
-/// texture -- a terrain chunk's painted mix included -- and its emissive
+/// texture -- a terrain chunk's painted mix and a lit custom shader's
+/// `surface` included -- and its emissive
 /// map, each as the realtime GI asks for it.
 fn layer_sources(
     row: &bsengine_render::gi_scene::StaticRow,
@@ -408,27 +409,36 @@ fn layer_sources(
 /// for a source with no layer -- none, and that surface bakes with its mean
 /// colour, as every surface did before; said on the log, since the bake
 /// then differs from what the realtime GI shows.
+///
+/// Drawn by the surface (`WgpuSurface::read_back_gi_layers`), which holds a
+/// lit custom shader's pipelines: its layer is the shader's `surface`, as the
+/// realtime GI's is.
 fn read_layers(
-    world: &World,
+    world: &mut World,
     sources: &[bsengine_rhi_wgpu::gi_albedo::LayerSource],
 ) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
     if sources.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let (Some(surface), Some(textures), Some(meshes)) = (
-        world.get_resource::<bsengine_rhi_wgpu::WgpuSurfaceResource>(),
-        world.get_resource::<bsengine_rhi_wgpu::GpuTextureRegistry>(),
-        world.get_resource::<GpuMeshRegistry>(),
-    ) else {
+    let has_all = world.contains_resource::<bsengine_rhi_wgpu::WgpuSurfaceResource>()
+        && world.contains_resource::<bsengine_rhi_wgpu::GpuTextureRegistry>()
+        && world.contains_resource::<GpuMeshRegistry>();
+    if !has_all {
         tracing::warn!(
             "lightmap bake: no renderer to draw the surfaces' textures with; they bake with \
              their mean colours"
         );
         return (Vec::new(), vec![None; sources.len()]);
-    };
-    let (device, queue) = (surface.0.device_arc(), surface.0.queue_arc());
-    let (layers, indices) =
-        bsengine_rhi_wgpu::gi_albedo::read_back_layers(&device, &queue, textures, meshes, sources);
+    }
+    let (layers, indices) = world.resource_scope(
+        |world, mut surface: bevy_ecs::prelude::Mut<bsengine_rhi_wgpu::WgpuSurfaceResource>| {
+            surface.0.read_back_gi_layers(
+                world.resource::<bsengine_rhi_wgpu::GpuTextureRegistry>(),
+                world.resource::<GpuMeshRegistry>(),
+                sources,
+            )
+        },
+    );
     let missing = indices.iter().filter(|i| i.is_none()).count();
     if missing > 0 {
         tracing::warn!(
@@ -481,7 +491,9 @@ fn push_row(
 /// What one baked renderer is made of: a static entity's mesh, or a static
 /// terrain's chunks, which share its one rectangle.
 enum Source {
-    Mesh(bsengine_render::gi_scene::StaticRow),
+    // Boxed: a row can carry a lit custom shader's material (`GiLit`), which
+    // made it several times the size of the terrain variant.
+    Mesh(Box<bsengine_render::gi_scene::StaticRow>),
     Terrain {
         chunks: Vec<bsengine_render::gi_scene::StaticRow>,
         resolution_scale: f32,
@@ -499,7 +511,7 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
     };
     let mut rows: Vec<(String, Source)> = Vec::new();
     for row in bsengine_render::gi_scene::static_rows(world) {
-        rows.push((name_of(world, row.entity)?, Source::Mesh(row)));
+        rows.push((name_of(world, row.entity)?, Source::Mesh(Box::new(row))));
     }
 
     // The terrain. A chunk of a `LightmapStatic` terrain is baked, all of a
@@ -565,7 +577,7 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
     let ordered: Vec<&bsengine_render::gi_scene::StaticRow> = rows
         .iter()
         .flat_map(|(_, source)| match source {
-            Source::Mesh(row) => std::slice::from_ref(row),
+            Source::Mesh(row) => std::slice::from_ref(&**row),
             Source::Terrain { chunks, .. } => chunks.as_slice(),
         })
         .chain(&traced_terrain)

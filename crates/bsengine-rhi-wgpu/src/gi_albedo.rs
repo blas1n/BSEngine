@@ -53,6 +53,23 @@
 //! as the materials' textures, which are given theirs first: a material's
 //! texture is usually shared by many renderers, a chunk's mix by none.
 //!
+//! # Lit custom shaders
+//!
+//! A renderer drawn by a lit custom shader is its `surface`, which its
+//! `Material` is not: a layer of its own, its albedo drawn into its uvs as
+//! a chunk's mix is ([`GiAlbedoSource::Lit`]), through the shader's own
+//! pipeline (`gi_albedo_lit_wgsl` in `surface.rs`, from the capture module
+//! the shader compiles for the probes). The array cannot draw it alone --
+//! the pipeline and the groups it binds are the surface's -- so a caller
+//! hands it a `LitSurfaces`. One layer per renderer, from the same
+//! [`MAX_GI_ALBEDO_LAYERS`], after the textures as a chunk's is; drawn
+//! where the renderer is the first time and kept while it moves (Lumen's
+//! cards likewise), drawn again when its shader is recompiled or its mesh,
+//! material or maps change. Before this every custom-shaded renderer
+//! bounced its material: a panel drawn green lit the room the colour its
+//! `Material` said. Unity's Meta pass and Godot's `bake_render_uv2` draw a
+//! custom material the same way.
+//!
 //! # The offline bake
 //!
 //! `--bake` reads the same layers ([`read_back_layers`]): drawn the same
@@ -67,7 +84,7 @@ use std::collections::HashMap;
 
 use glam::Mat4;
 
-use crate::realtime_gi::{GiAlbedoSource, GiSplat};
+use crate::realtime_gi::{GiAlbedoSource, GiLit, GiSplat};
 
 /// Each layer's size, in texels a side.
 pub const GI_ALBEDO_SIZE: u32 = 256;
@@ -75,34 +92,142 @@ pub const GI_ALBEDO_SIZE: u32 = 256;
 pub const MAX_GI_ALBEDO_LAYERS: u32 = 64;
 /// sRGB, as the colours were: a sample comes back linear, as the mesh
 /// shader's does.
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub(crate) const GI_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const FORMAT: wgpu::TextureFormat = GI_ALBEDO_FORMAT;
 const MIPS: u32 = GI_ALBEDO_SIZE.ilog2() + 1;
 
-/// What a layer holds: one texture, or one terrain chunk's mix where it is
-/// (its model matrix, bit for bit).
+/// What a layer holds: one texture, one terrain chunk's mix where it is
+/// (its model matrix, bit for bit), or one renderer's lit custom shader
+/// ([`GiLit`]: the shader, the entity, its mesh, and a hash of its
+/// material -- not where it is, see [`GiLit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LayerKey {
     Texture(u64),
     Splat(GiSplat, [u32; 16]),
+    Lit {
+        shader: u64,
+        entity: u64,
+        mesh: u64,
+        material: u64,
+    },
 }
 
-/// A layer a renderer asks for: what it holds, and for a chunk, the mesh to
-/// draw it from.
+/// A lit custom shader's material, hashed for its [`LayerKey`]: every value
+/// its draw binds, so an edited base colour is another layer, drawn again,
+/// as an edited texture is. FNV-1a over the bits.
+fn lit_material_hash(lit: &GiLit) -> u64 {
+    let m = &lit.material;
+    let floats = [
+        m.metallic,
+        m.roughness,
+        m.emissive.x,
+        m.emissive.y,
+        m.emissive.z,
+        m.base_color.x,
+        m.base_color.y,
+        m.base_color.z,
+        m.opacity,
+        m.normal_scale,
+        m.occlusion_strength,
+    ]
+    .map(|f| u64::from(f.to_bits()));
+    let id = |t: Option<u64>| t.unwrap_or(u64::MAX);
+    floats
+        .into_iter()
+        .chain([
+            id(lit.texture),
+            id(m.normal_texture),
+            id(m.orm_texture),
+            id(m.emissive_texture),
+        ])
+        .flat_map(u64::to_le_bytes)
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
+/// What draws a lit custom shader's layer: the surface, which holds the
+/// shader's pipelines and the groups they bind (`WgpuSurface`'s
+/// `LitGiAlbedo`). The array cannot draw one alone, as it draws a texture
+/// or a chunk's mix: the colour is the author's `surface`, compiled with
+/// the shader.
+pub(crate) trait LitSurfaces {
+    /// The shader's compile ([`lit_shader_key`](crate::realtime_gi::lit_shader_key)
+    /// of its path), or `None` while it has no pipeline to draw a layer
+    /// with: not compiled yet, unlit, or a `surface` the capture's module
+    /// cannot compile.
+    fn generation(&self, shader: u64) -> Option<u64>;
+    /// Draws `lit`'s albedo into `target` -- level 0 of its layer -- from
+    /// `mesh` where `model` puts it. `false`, drawing nothing, when it
+    /// cannot.
+    fn draw(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        lit: &GiLit,
+        mesh: &crate::mesh::GpuMesh,
+        model: Mat4,
+        target: &wgpu::TextureView,
+    ) -> bool;
+}
+
+/// No lit shader can be drawn: what a caller without a surface passes. A
+/// renderer whose source is [`GiAlbedoSource::Lit`] then has no layer, and
+/// bounces its mean colour.
+pub(crate) struct NoLitSurfaces;
+
+impl LitSurfaces for NoLitSurfaces {
+    fn generation(&self, _: u64) -> Option<u64> {
+        None
+    }
+
+    fn draw(
+        &self,
+        _: &wgpu::Device,
+        _: &mut wgpu::CommandEncoder,
+        _: &GiLit,
+        _: &crate::mesh::GpuMesh,
+        _: Mat4,
+        _: &wgpu::TextureView,
+    ) -> bool {
+        false
+    }
+}
+
+/// A layer a renderer asks for: what it holds, and for a chunk or a lit
+/// renderer, the mesh to draw it from and where.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Want {
     key: LayerKey,
     mesh_id: u64,
+    model: Mat4,
+    lit: Option<GiLit>,
 }
 
 impl Want {
     pub(crate) fn new(source: GiAlbedoSource, mesh_id: u64, model: Mat4) -> Self {
-        let key = match source {
-            GiAlbedoSource::Texture(id) => LayerKey::Texture(id),
-            GiAlbedoSource::Splat(splat) => {
-                LayerKey::Splat(splat, model.to_cols_array().map(f32::to_bits))
-            }
+        let (key, lit) = match source {
+            GiAlbedoSource::Texture(id) => (LayerKey::Texture(id), None),
+            GiAlbedoSource::Splat(splat) => (
+                LayerKey::Splat(splat, model.to_cols_array().map(f32::to_bits)),
+                None,
+            ),
+            GiAlbedoSource::Lit(lit) => (
+                LayerKey::Lit {
+                    shader: lit.shader,
+                    entity: lit.entity,
+                    mesh: mesh_id,
+                    material: lit_material_hash(&lit),
+                },
+                Some(lit),
+            ),
         };
-        Self { key, mesh_id }
+        Self {
+            key,
+            mesh_id,
+            model,
+            lit,
+        }
     }
 
     /// The key [`GiAlbedoArray::update`]'s map holds the layer under.
@@ -110,13 +235,17 @@ impl Want {
         self.key
     }
 
-    /// The registry generations of every texture the layer is drawn from,
-    /// or `None` while one of them is not on the GPU (or the chunk's mesh
-    /// is not).
+    /// The registry generations of every texture the layer is drawn from
+    /// -- and for a lit renderer its shader's compile first -- or `None`
+    /// while one of them is not on the GPU (or the mesh is not, or the
+    /// shader cannot be drawn: [`LitSurfaces::generation`]). A lit
+    /// renderer's layer waits for its material's maps as a chunk's waits
+    /// for its layers: drawn before, it would be kept white.
     fn generations(
         &self,
         registry: &crate::texture::GpuTextureRegistry,
         meshes: &crate::mesh::GpuMeshRegistry,
+        lit_surfaces: &dyn LitSurfaces,
     ) -> Option<[u64; 5]> {
         let of = |id: u64| {
             registry.get_view(id)?;
@@ -128,6 +257,26 @@ impl Want {
                 meshes.get(self.mesh_id)?;
                 let [a, b, c, d] = splat.layers;
                 Some([of(splat.weight)?, of(a)?, of(b)?, of(c)?, of(d)?])
+            }
+            LayerKey::Lit { shader, .. } => {
+                meshes.get(self.mesh_id)?;
+                let lit = self.lit.as_ref()?;
+                let m = &lit.material;
+                // The maps' generations folded into one: five slots, and
+                // the shader takes the first.
+                let maps = [
+                    lit.texture,
+                    m.normal_texture,
+                    m.orm_texture,
+                    m.emissive_texture,
+                ]
+                .into_iter()
+                .flatten()
+                .map(of)
+                .collect::<Option<Vec<u64>>>()?;
+                let mut out = [lit_surfaces.generation(shader)?, 0, 0, 0, 0];
+                out[1..1 + maps.len()].copy_from_slice(&maps);
+                Some(out)
             }
         }
     }
@@ -151,6 +300,8 @@ pub struct GiAlbedoStats {
     pub drawn: u64,
     /// Of `drawn`, terrain chunks' mixes.
     pub splats_drawn: u64,
+    /// Of `drawn`, lit custom shaders' albedos ([`GiAlbedoSource::Lit`]).
+    pub lits_drawn: u64,
 }
 
 pub(crate) struct GiAlbedoArray {
@@ -172,6 +323,7 @@ pub(crate) struct GiAlbedoArray {
     splat_layout: std::sync::Arc<wgpu::BindGroupLayout>,
     drawn: u64,
     splats_drawn: u64,
+    lits_drawn: u64,
     warned_full: bool,
 }
 
@@ -316,6 +468,7 @@ impl GiAlbedoArray {
             splat_layout,
             drawn: 0,
             splats_drawn: 0,
+            lits_drawn: 0,
             warned_full: false,
         }
     }
@@ -473,6 +626,7 @@ impl GiAlbedoArray {
             capacity: self.capacity,
             drawn: self.drawn,
             splats_drawn: self.splats_drawn,
+            lits_drawn: self.lits_drawn,
         }
     }
 
@@ -480,13 +634,17 @@ impl GiAlbedoArray {
     /// new or one of its textures changed, frees the layers nothing wants
     /// any more, and returns which layer each source has. One not on the
     /// GPU yet, or past [`MAX_GI_ALBEDO_LAYERS`], has none. Textures are
-    /// given theirs before terrain chunks.
+    /// given theirs before terrain chunks and lit renderers, which keep the
+    /// order they came in: a texture is usually shared by many renderers,
+    /// a chunk's mix or a lit renderer's surface by none. A lit renderer's
+    /// layer is drawn by `lit_surfaces`.
     pub(crate) fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         registry: Option<&crate::texture::GpuTextureRegistry>,
         meshes: &crate::mesh::GpuMeshRegistry,
+        lit_surfaces: &dyn LitSurfaces,
         wanted: &[Want],
     ) -> HashMap<LayerKey, u32> {
         let mut out = HashMap::new();
@@ -498,10 +656,10 @@ impl GiAlbedoArray {
             let mut wanted: Vec<(Want, [u64; 5])> = wanted
                 .iter()
                 .filter(|w| seen.insert(w.key))
-                .filter_map(|&w| Some((w, w.generations(registry, meshes)?)))
+                .filter_map(|&w| Some((w, w.generations(registry, meshes, lit_surfaces)?)))
                 .collect();
             // Stable: within each kind, the order the renderers came in.
-            wanted.sort_by_key(|(w, _)| matches!(w.key, LayerKey::Splat(..)));
+            wanted.sort_by_key(|(w, _)| !matches!(w.key, LayerKey::Texture(_)));
             wanted
         };
         // Free first, so a source that came in this update can take the
@@ -535,9 +693,9 @@ impl GiAlbedoArray {
                         if !self.warned_full {
                             self.warned_full = true;
                             tracing::warn!(
-                                "realtime GI: more than {MAX_GI_ALBEDO_LAYERS} material textures \
-                                 and terrain chunks in the scene; the rest bounce and reflect \
-                                 their mean colour"
+                                "realtime GI: more than {MAX_GI_ALBEDO_LAYERS} material textures, \
+                                 terrain chunks and lit custom-shaded renderers in the scene; \
+                                 the rest bounce and reflect their mean colour"
                             );
                         }
                         continue;
@@ -566,20 +724,22 @@ impl GiAlbedoArray {
                 .collect();
         }
         if !dirty.is_empty() {
-            self.draw(device, queue, registry, meshes, &dirty);
+            self.draw(device, queue, registry, meshes, lit_surfaces, &dirty);
         }
         out
     }
 
     /// Draws each of `layers` from its source: level 0 from a texture
-    /// through its own mips, or a terrain chunk's mix ([`Self::draw_splat`]);
-    /// each level after from the one above it.
+    /// through its own mips, a terrain chunk's mix ([`Self::draw_splat`]),
+    /// or a lit renderer's albedo (`lit_surfaces`); each level after from
+    /// the one above it.
     fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         registry: &crate::texture::GpuTextureRegistry,
         meshes: &crate::mesh::GpuMeshRegistry,
+        lit_surfaces: &dyn LitSurfaces,
         layers: &[usize],
     ) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -623,11 +783,31 @@ impl GiAlbedoArray {
                     self.splats_drawn += 1;
                     None
                 }
+                LayerKey::Lit { .. } => {
+                    let target = level_view(l as u32, 0);
+                    let drew = layer.want.lit.is_some_and(|lit| {
+                        meshes.get(layer.want.mesh_id).is_some_and(|mesh| {
+                            lit_surfaces.draw(
+                                device,
+                                &mut encoder,
+                                &lit,
+                                mesh,
+                                layer.want.model,
+                                &target,
+                            )
+                        })
+                    });
+                    if !drew {
+                        continue;
+                    }
+                    self.lits_drawn += 1;
+                    None
+                }
             };
             for level in 0..MIPS {
                 let above = (level > 0).then(|| level_view(l as u32, level - 1));
                 let Some(from) = above.as_ref().or(source) else {
-                    // A chunk's level 0, drawn above.
+                    // A chunk's or a lit renderer's level 0, drawn above.
                     continue;
                 };
                 let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -773,6 +953,10 @@ pub struct LayerSource {
 /// yet, or past [`MAX_GI_ALBEDO_LAYERS`] (warned, as the GI warns), whose
 /// surfaces then bake with their mean colour as before. Two sources of one
 /// texture share it. Blocks until the copy is read.
+///
+/// A lit custom shader's source ([`GiAlbedoSource::Lit`]) has no layer here:
+/// its pipelines are the surface's, whose
+/// `WgpuSurface::read_back_gi_layers` draws them.
 pub fn read_back_layers(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -780,12 +964,24 @@ pub fn read_back_layers(
     meshes: &crate::mesh::GpuMeshRegistry,
     sources: &[LayerSource],
 ) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
+    read_back_layers_with(device, queue, registry, meshes, &NoLitSurfaces, sources)
+}
+
+/// [`read_back_layers`], a lit renderer's layer drawn by `lit_surfaces`.
+pub(crate) fn read_back_layers_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    registry: &crate::texture::GpuTextureRegistry,
+    meshes: &crate::mesh::GpuMeshRegistry,
+    lit_surfaces: &dyn LitSurfaces,
+    sources: &[LayerSource],
+) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
     let wanted: Vec<Want> = sources
         .iter()
         .map(|s| Want::new(s.source, s.mesh_id, s.model))
         .collect();
     let mut array = GiAlbedoArray::new(device);
-    let assigned = array.update(device, queue, Some(registry), meshes, &wanted);
+    let assigned = array.update(device, queue, Some(registry), meshes, lit_surfaces, &wanted);
     let indices: Vec<Option<u32>> = wanted
         .iter()
         .map(|w| assigned.get(&w.key()).copied())

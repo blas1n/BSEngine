@@ -337,6 +337,36 @@ fn not_ready(world: &mut World) -> Vec<String> {
             out.push(format!("the emissive map '{map}' of '{name}'"));
         }
     }
+
+    // A static renderer's custom shader, until it is compiled: a lit one's
+    // GI layer -- its albedo and its emission -- is drawn only then
+    // (`gi_scene::lit_surface`), and a bake taken before bakes its
+    // `Material` instead, without a word. One that cannot load or compile
+    // is not waited for, as a texture the cache gave up on is not.
+    let mut shaders = world.query_filtered::<(
+        Option<&bsengine_scene::Name>,
+        &bsengine_core::CustomShader,
+    ), bevy_ecs::query::With<LightmapStatic>>();
+    let named: Vec<(String, String)> = shaders
+        .iter(world)
+        .map(|(name, cs)| {
+            (
+                name.map(|n| n.0.clone())
+                    .unwrap_or_else(|| "<unnamed>".into()),
+                cs.path.clone(),
+            )
+        })
+        .collect();
+    if let Some(surface) = world.get_resource::<bsengine_rhi_wgpu::WgpuSurfaceResource>() {
+        for (name, path) in named {
+            let settling = surface.0.custom_shader_pending(&path)
+                || (!surface.0.has_custom_shader(&path)
+                    && bsengine_render::plugin::custom_shader_loading(world, &path));
+            if settling {
+                out.push(format!("the custom shader '{path}' of '{name}'"));
+            }
+        }
+    }
     out
 }
 
@@ -385,7 +415,8 @@ struct Gathered {
 /// The layers a row's surface is read from where a ray lands: its albedo
 /// texture -- a terrain chunk's painted mix and a lit custom shader's
 /// `surface` included -- and its emissive
-/// map, each as the realtime GI asks for it.
+/// map, each as the realtime GI asks for it. A lit custom shader's emission
+/// is its own layer's ([`push_row`]), so its material's map is not asked for.
 fn layer_sources(
     row: &bsengine_render::gi_scene::StaticRow,
 ) -> [Option<bsengine_rhi_wgpu::gi_albedo::LayerSource>; 2] {
@@ -396,12 +427,22 @@ fn layer_sources(
             mesh_id: row.mesh_id,
             model: row.model,
         }),
-        row.emissive_map.map(|(id, _)| LayerSource {
-            source: bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Texture(id),
-            mesh_id: 0,
-            model: glam::Mat4::IDENTITY,
-        }),
+        row.emissive_map
+            .filter(|_| !is_lit(row))
+            .map(|(id, _)| LayerSource {
+                source: bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Texture(id),
+                mesh_id: 0,
+                model: glam::Mat4::IDENTITY,
+            }),
     ]
+}
+
+/// Whether `row` is drawn by a lit custom shader the GI can draw.
+fn is_lit(row: &bsengine_render::gi_scene::StaticRow) -> bool {
+    matches!(
+        row.texture,
+        Some((bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Lit(_), _))
+    )
 }
 
 /// The renderer's layers of `sources` ([`bsengine_rhi_wgpu::gi_albedo::read_back_layers`])
@@ -416,9 +457,14 @@ fn layer_sources(
 fn read_layers(
     world: &mut World,
     sources: &[bsengine_rhi_wgpu::gi_albedo::LayerSource],
-) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
+) -> bsengine_rhi_wgpu::gi_albedo::ReadBackLayers {
+    let none = |n: usize| bsengine_rhi_wgpu::gi_albedo::ReadBackLayers {
+        textures: Vec::new(),
+        indices: vec![None; n],
+        emission: vec![None; n],
+    };
     if sources.is_empty() {
-        return (Vec::new(), Vec::new());
+        return none(0);
     }
     let has_all = world.contains_resource::<bsengine_rhi_wgpu::WgpuSurfaceResource>()
         && world.contains_resource::<bsengine_rhi_wgpu::GpuTextureRegistry>()
@@ -428,9 +474,9 @@ fn read_layers(
             "lightmap bake: no renderer to draw the surfaces' textures with; they bake with \
              their mean colours"
         );
-        return (Vec::new(), vec![None; sources.len()]);
+        return none(sources.len());
     }
-    let (layers, indices) = world.resource_scope(
+    let read = world.resource_scope(
         |world, mut surface: bevy_ecs::prelude::Mut<bsengine_rhi_wgpu::WgpuSurfaceResource>| {
             surface.0.read_back_gi_layers(
                 world.resource::<bsengine_rhi_wgpu::GpuTextureRegistry>(),
@@ -439,7 +485,7 @@ fn read_layers(
             )
         },
     );
-    let missing = indices.iter().filter(|i| i.is_none()).count();
+    let missing = read.indices.iter().filter(|i| i.is_none()).count();
     if missing > 0 {
         tracing::warn!(
             "lightmap bake: {missing} of {} surface textures have no layer to read; those \
@@ -447,18 +493,20 @@ fn read_layers(
             sources.len()
         );
     }
-    (layers, indices)
+    read
 }
 
 /// `row`'s triangles, reading their layers where `layers` has them: then
 /// each colour is the material's factor, the texel multiplying it where a
 /// ray lands, as the realtime GI builds its own (`land_geometry`); where
-/// not, the mean colour `row` carries.
+/// not, the mean colour `row` carries. A lit custom shader's emission is
+/// its layer's (`lit_emission`, read back with it: a texture and the factor
+/// it was divided by), where it has one.
 fn push_row(
     vertices: &[bsengine_rhi_wgpu::mesh::Vertex],
     indices: &[u32],
     row: &bsengine_render::gi_scene::StaticRow,
-    layers: [Option<u32>; 2],
+    (layers, lit_emission): ([Option<u32>; 2], Option<(u32, f32)>),
     renderer: u32,
     out: &mut Vec<BakeTriangle>,
 ) {
@@ -466,8 +514,9 @@ fn push_row(
         (Some((_, factor)), Some(layer)) => (factor, layer),
         _ => (row.albedo, bsengine_bake::NO_TEXTURE),
     };
-    let (emissive, emissive_texture) = match (row.emissive_map, layers[1]) {
-        (Some((_, factor)), Some(layer)) => (factor, layer),
+    let (emissive, emissive_texture) = match (lit_emission, row.emissive_map, layers[1]) {
+        (Some((texture, scale)), _, _) if is_lit(row) => (glam::Vec3::splat(scale), texture),
+        (_, Some((_, factor)), Some(layer)) => (factor, layer),
         _ => (row.emissive, bsengine_bake::NO_TEXTURE),
     };
     let start = out.len();
@@ -584,12 +633,21 @@ fn gather(world: &mut World) -> Result<Gathered, String> {
         .collect();
     let wanted: Vec<[Option<_>; 2]> = ordered.iter().map(|r| layer_sources(r)).collect();
     let sources: Vec<_> = wanted.iter().flatten().flatten().copied().collect();
-    let (textures, found) = read_layers(world, &sources);
-    let mut found = found.into_iter();
+    let read = read_layers(world, &sources);
+    let textures = read.textures;
+    let mut found = read.indices.into_iter().zip(read.emission);
+    // Each row's albedo and emissive map layers, and its lit emission: the
+    // albedo source's, which is the lit layer where there is one.
     let mut layers = wanted
         .iter()
-        .map(|w| w.map(|s| s.and_then(|_| found.next().flatten())))
-        .collect::<Vec<[Option<u32>; 2]>>()
+        .map(|w| {
+            let [albedo, map] = w.map(|s| s.and_then(|_| found.next()));
+            (
+                [albedo.and_then(|a| a.0), map.and_then(|m| m.0)],
+                albedo.and_then(|a| a.1),
+            )
+        })
+        .collect::<Vec<([Option<u32>; 2], Option<(u32, f32)>)>>()
         .into_iter();
 
     let registry = world.resource::<GpuMeshRegistry>();

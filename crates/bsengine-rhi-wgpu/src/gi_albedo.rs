@@ -70,6 +70,21 @@
 //! `Material` said. Unity's Meta pass and Godot's `bake_render_uv2` draw a
 //! custom material the same way.
 //!
+//! # A lit shader's emission
+//!
+//! What a lit `surface` emits is drawn too, into a second array beside this
+//! one at the same layer ([`GI_EMISSION_FORMAT`], half floats): emission is
+//! radiance, brighter than 1 as often as not, which an sRGB byte cannot
+//! hold. Unity's Meta pass and Lumen's surface cache keep the emissive apart
+//! from the albedo the same way, in a format of its own. A tracer reads a
+//! renderer's emission there when its emissive layer is
+//! [`GI_EMISSION_LAYER_BASE`] or more (`hit_surface`), the layer that number
+//! less; below it, an emissive map in this array times the material's
+//! factor, as before. Only lit renderers have one, so the array is one
+//! layer until a lit renderer has a layer, and then as many as this one.
+//! Before this a custom shader's emission was its `Material`'s: a panel its
+//! shader lit up lit nothing.
+//!
 //! # The offline bake
 //!
 //! `--bake` reads the same layers ([`read_back_layers`]): drawn the same
@@ -94,6 +109,13 @@ pub const MAX_GI_ALBEDO_LAYERS: u32 = 64;
 /// shader's does.
 pub(crate) const GI_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const FORMAT: wgpu::TextureFormat = GI_ALBEDO_FORMAT;
+/// A lit renderer's emission: linear radiance, which may be over 1.
+pub(crate) const GI_EMISSION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// The emissive layer a tracer reads from the emission array rather than
+/// this one: a renderer's emissive layer is this plus its layer of the
+/// emission array. The two arrays' layers never exceed
+/// [`MAX_GI_ALBEDO_LAYERS`], so no emissive map's layer reaches it.
+pub const GI_EMISSION_LAYER_BASE: u32 = MAX_GI_ALBEDO_LAYERS;
 const MIPS: u32 = GI_ALBEDO_SIZE.ilog2() + 1;
 
 /// What a layer holds: one texture, one terrain chunk's mix where it is
@@ -157,9 +179,10 @@ pub(crate) trait LitSurfaces {
     /// with: not compiled yet, unlit, or a `surface` the capture's module
     /// cannot compile.
     fn generation(&self, shader: u64) -> Option<u64>;
-    /// Draws `lit`'s albedo into `target` -- level 0 of its layer -- from
-    /// `mesh` where `model` puts it. `false`, drawing nothing, when it
-    /// cannot.
+    /// Draws `lit`'s albedo into `target` and its emission into `emission`
+    /// -- level 0 of its layer of each array -- from `mesh` where `model`
+    /// puts it. `false`, drawing nothing, when it cannot.
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         device: &wgpu::Device,
@@ -168,6 +191,7 @@ pub(crate) trait LitSurfaces {
         mesh: &crate::mesh::GpuMesh,
         model: Mat4,
         target: &wgpu::TextureView,
+        emission: &wgpu::TextureView,
     ) -> bool;
 }
 
@@ -188,6 +212,7 @@ impl LitSurfaces for NoLitSurfaces {
         _: &GiLit,
         _: &crate::mesh::GpuMesh,
         _: Mat4,
+        _: &wgpu::TextureView,
         _: &wgpu::TextureView,
     ) -> bool {
         false
@@ -314,6 +339,13 @@ pub(crate) struct GiAlbedoArray {
     /// a material's texture coordinates may run past 0..1 to tile it.
     sampler: wgpu::Sampler,
     pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// A lit renderer's emission, at its layer of this array: one layer
+    /// until a lit renderer has a layer, then `capacity`.
+    emission: crate::profiler::TrackedTexture,
+    emission_view: wgpu::TextureView,
+    emission_capacity: u32,
+    /// The blit, into [`GI_EMISSION_FORMAT`]: the emission's mips.
+    emission_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     blit_layout: std::sync::Arc<wgpu::BindGroupLayout>,
     /// Trilinear and clamped, as `terrain_layers` draws with: a source
     /// larger than a layer is read through its own mips.
@@ -416,31 +448,35 @@ impl GiAlbedoArray {
             bind_group_layouts: &[Some(&blit_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("gi albedo blit"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let blit = |format| {
+            device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("gi albedo blit"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = blit(FORMAT);
+        let emission_pipeline = blit(GI_EMISSION_FORMAT);
         let filter = |address| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("gi albedo sampler"),
@@ -454,7 +490,8 @@ impl GiAlbedoArray {
             })
         };
         let (splat_pipeline, splat_layout) = Self::splat_pipeline(device);
-        let (texture, view) = Self::array(device, 1);
+        let (texture, view) = Self::array(device, FORMAT, 1);
+        let (emission, emission_view) = Self::array(device, GI_EMISSION_FORMAT, 1);
         Self {
             layers: Vec::new(),
             capacity: 1,
@@ -462,6 +499,10 @@ impl GiAlbedoArray {
             view,
             sampler: filter(wgpu::AddressMode::Repeat),
             pipeline,
+            emission,
+            emission_view,
+            emission_capacity: 1,
+            emission_pipeline,
             blit_layout,
             blit_sampler: filter(wgpu::AddressMode::ClampToEdge),
             splat_pipeline,
@@ -578,6 +619,7 @@ impl GiAlbedoArray {
 
     fn array(
         device: &wgpu::Device,
+        format: wgpu::TextureFormat,
         layers: u32,
     ) -> (crate::profiler::TrackedTexture, wgpu::TextureView) {
         let texture = crate::profiler::create_tracked_texture(
@@ -592,7 +634,7 @@ impl GiAlbedoArray {
                 mip_level_count: MIPS,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
+                format,
                 // `COPY_SRC` for [`read_back_layers`].
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -613,6 +655,12 @@ impl GiAlbedoArray {
     /// The array, for a tracer's bind group.
     pub(crate) fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+
+    /// The emission array, for a tracer's bind group: read with the same
+    /// sampler, at [`GI_EMISSION_LAYER_BASE`] and up.
+    pub(crate) fn emission_view(&self) -> &wgpu::TextureView {
+        &self.emission_view
     }
 
     /// The sampler a tracer reads it with.
@@ -717,11 +765,25 @@ impl GiAlbedoArray {
         let needed = (self.layers.len() as u32).max(1);
         if needed > self.capacity {
             self.capacity = needed.next_power_of_two().min(MAX_GI_ALBEDO_LAYERS);
-            (self.texture, self.view) = Self::array(device, self.capacity);
+            (self.texture, self.view) = Self::array(device, FORMAT, self.capacity);
             // A new array holds nothing: every live layer is drawn again.
             dirty = (0..self.layers.len())
                 .filter(|&l| self.layers[l].is_some())
                 .collect();
+        }
+        // The emission array is as large as this one once a lit renderer
+        // has a layer -- before, one layer no tracer reads, as no emissive
+        // layer names it. Never smaller after: a lit renderer coming and
+        // going would otherwise make it again each time.
+        let lit = |l: &Option<Layer>| l.is_some_and(|l| matches!(l.want.key, LayerKey::Lit { .. }));
+        if self.emission_capacity < self.capacity && self.layers.iter().any(lit) {
+            self.emission_capacity = self.capacity;
+            (self.emission, self.emission_view) =
+                Self::array(device, GI_EMISSION_FORMAT, self.emission_capacity);
+            // It holds nothing, and needs no redraw of its own: it grows
+            // only with this array (every live layer dirty above) or when
+            // the first lit layer comes in (new, so dirty too) -- once a lit
+            // layer lives the two are kept the same size.
         }
         if !dirty.is_empty() {
             self.draw(device, queue, registry, meshes, lit_surfaces, &dirty);
@@ -745,8 +807,8 @@ impl GiAlbedoArray {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("gi albedo array"),
         });
-        let level_view = |layer: u32, level: u32| {
-            self.texture.create_view(&wgpu::TextureViewDescriptor {
+        let view_of = |texture: &wgpu::Texture, layer: u32, level: u32| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("gi albedo layer level"),
                 dimension: Some(wgpu::TextureViewDimension::D2),
                 base_array_layer: layer,
@@ -756,6 +818,8 @@ impl GiAlbedoArray {
                 ..Default::default()
             })
         };
+        let level_view = |layer: u32, level: u32| view_of(&self.texture, layer, level);
+        let emission_view = |layer: u32, level: u32| view_of(&self.emission, layer, level);
         for &l in layers {
             let Some(layer) = self.layers[l] else {
                 continue;
@@ -785,6 +849,7 @@ impl GiAlbedoArray {
                 }
                 LayerKey::Lit { .. } => {
                     let target = level_view(l as u32, 0);
+                    let emission = emission_view(l as u32, 0);
                     let drew = layer.want.lit.is_some_and(|lit| {
                         meshes.get(layer.want.mesh_id).is_some_and(|mesh| {
                             lit_surfaces.draw(
@@ -794,6 +859,7 @@ impl GiAlbedoArray {
                                 mesh,
                                 layer.want.model,
                                 &target,
+                                &emission,
                             )
                         })
                     });
@@ -804,8 +870,24 @@ impl GiAlbedoArray {
                     None
                 }
             };
-            for level in 0..MIPS {
-                let above = (level > 0).then(|| level_view(l as u32, level - 1));
+            // A lit renderer's emission has its mips too, from its level 0
+            // drawn above: blurred by the same footprint as its albedo.
+            let emits = matches!(layer.want.key, LayerKey::Lit { .. });
+            let chains: &[(
+                &dyn Fn(u32, u32) -> wgpu::TextureView,
+                &wgpu::RenderPipeline,
+            )] = if emits {
+                &[
+                    (&level_view, &self.pipeline),
+                    (&emission_view, &self.emission_pipeline),
+                ]
+            } else {
+                &[(&level_view, &self.pipeline)]
+            };
+            for (level, &(chain_view, pipeline)) in
+                (0..MIPS).flat_map(|level| chains.iter().map(move |c| (level, c)))
+            {
+                let above = (level > 0).then(|| chain_view(l as u32, level - 1));
                 let Some(from) = above.as_ref().or(source) else {
                     // A chunk's or a lit renderer's level 0, drawn above.
                     continue;
@@ -824,7 +906,7 @@ impl GiAlbedoArray {
                         },
                     ],
                 });
-                let target = level_view(l as u32, level);
+                let target = chain_view(l as u32, level);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("gi albedo blit"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -841,7 +923,7 @@ impl GiAlbedoArray {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -931,7 +1013,6 @@ impl GiAlbedoArray {
     }
 }
 
-/// The array's entry in a tracer's bind group layout.
 /// What a renderer's layer is drawn from, for [`read_back_layers`]: its
 /// source, and for a terrain chunk the mesh and the place it is drawn at
 /// (ignored for a texture), as the realtime GI asks for one.
@@ -964,10 +1045,12 @@ pub fn read_back_layers(
     meshes: &crate::mesh::GpuMeshRegistry,
     sources: &[LayerSource],
 ) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
-    read_back_layers_with(device, queue, registry, meshes, &NoLitSurfaces, sources)
+    let read = read_back_layers_with(device, queue, registry, meshes, &NoLitSurfaces, sources);
+    (read.textures, read.indices)
 }
 
-/// [`read_back_layers`], a lit renderer's layer drawn by `lit_surfaces`.
+/// [`read_back_layers`], a lit renderer's layer drawn by `lit_surfaces`,
+/// and its emission read back too ([`ReadBackLayers::emission`]).
 pub(crate) fn read_back_layers_with(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -975,7 +1058,7 @@ pub(crate) fn read_back_layers_with(
     meshes: &crate::mesh::GpuMeshRegistry,
     lit_surfaces: &dyn LitSurfaces,
     sources: &[LayerSource],
-) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
+) -> ReadBackLayers {
     let wanted: Vec<Want> = sources
         .iter()
         .map(|s| Want::new(s.source, s.mesh_id, s.model))
@@ -989,11 +1072,116 @@ pub(crate) fn read_back_layers_with(
     // A fresh array fills from layer 0 up, with no gaps.
     let count = assigned.values().map(|l| l + 1).max().unwrap_or(0);
     if count == 0 {
-        return (Vec::new(), indices);
+        return ReadBackLayers {
+            textures: Vec::new(),
+            emission: vec![None; sources.len()],
+            indices,
+        };
     }
-    // 256 texels of 4 bytes is a row of 1024: the 256-byte row alignment
-    // a copy asks for, as it stands.
-    let row = GI_ALBEDO_SIZE * 4;
+    let mut textures: Vec<bsengine_bake::BakeTexture> =
+        read_level_0(device, queue, &array.texture, count, 4)
+            .as_chunks::<{ (GI_ALBEDO_SIZE * GI_ALBEDO_SIZE * 4) as usize }>()
+            .0
+            .iter()
+            .map(|layer| bsengine_bake::BakeTexture {
+                width: GI_ALBEDO_SIZE,
+                height: GI_ALBEDO_SIZE,
+                texels: layer.as_chunks::<4>().0.to_vec(),
+            })
+            .collect();
+    // A lit layer's emission, as a texture of its own after the albedo
+    // ones: the bake's textures are sRGB bytes, so the layer is divided by
+    // its brightest channel, which becomes the triangles' emissive factor
+    // -- an HDR emission kept to 1/255 of its peak in sRGB steps, finer
+    // where it is dim (Unity's lightmapper likewise takes a meta pass's
+    // emission in a scaled 8-bit encoding, RGBM).
+    let lit_layers: Vec<u32> = wanted
+        .iter()
+        .zip(&indices)
+        .filter(|(w, _)| matches!(w.key(), LayerKey::Lit { .. }))
+        .filter_map(|(_, l)| *l)
+        .collect();
+    let mut emission_of: HashMap<u32, (u32, f32)> = HashMap::new();
+    if !lit_layers.is_empty() {
+        let halves = read_level_0(device, queue, &array.emission, count, 8);
+        let texels = (GI_ALBEDO_SIZE * GI_ALBEDO_SIZE) as usize;
+        for &l in &lit_layers {
+            if emission_of.contains_key(&l) {
+                continue;
+            }
+            let bytes = &halves[l as usize * texels * 8..(l as usize + 1) * texels * 8];
+            let rgb: Vec<[f32; 3]> = bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|t| [0, 2, 4].map(|c| f16_to_f32(u16::from_le_bytes([t[c], t[c + 1]]))))
+                .collect();
+            let peak = rgb
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|c| c.is_finite())
+                .fold(0.0f32, f32::max);
+            if peak <= 0.0 {
+                // Emits nothing: a factor of 0, and no texture to read.
+                emission_of.insert(l, (bsengine_bake::NO_TEXTURE, 0.0));
+                continue;
+            }
+            let encode =
+                |c: f32| (linear_to_srgb((c / peak).clamp(0.0, 1.0)) * 255.0).round() as u8;
+            emission_of.insert(l, (textures.len() as u32, peak));
+            textures.push(bsengine_bake::BakeTexture {
+                width: GI_ALBEDO_SIZE,
+                height: GI_ALBEDO_SIZE,
+                texels: rgb
+                    .iter()
+                    .map(|&[r, g, b]| [encode(r), encode(g), encode(b), 255])
+                    .collect(),
+            });
+        }
+    }
+    let emission = wanted
+        .iter()
+        .zip(&indices)
+        .map(|(w, l)| match (w.key(), l) {
+            (LayerKey::Lit { .. }, Some(l)) => emission_of.get(l).copied(),
+            _ => None,
+        })
+        .collect();
+    ReadBackLayers {
+        textures,
+        indices,
+        emission,
+    }
+}
+
+/// What [`read_back_layers_with`] read: the layers, each source's layer
+/// among them, and a lit source's emission.
+pub struct ReadBackLayers {
+    /// The layers, as `bsengine_bake::BakeInput::textures`: the albedo
+    /// layers first, then each lit layer's emission.
+    pub textures: Vec<bsengine_bake::BakeTexture>,
+    /// Each source's albedo layer among `textures`, `None` for none.
+    pub indices: Vec<Option<u32>>,
+    /// For a lit source with a layer, its emission: the texture among
+    /// `textures` (`bsengine_bake::NO_TEXTURE` where it emits nothing) and
+    /// the factor its texels are multiplied by, the layer's brightest
+    /// channel. `None` for every other source.
+    pub emission: Vec<Option<(u32, f32)>>,
+}
+
+/// Level 0 of the first `count` layers of `texture`, `texel` bytes each,
+/// read back to the CPU, layer after layer. Blocks until it is read.
+fn read_level_0(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    count: u32,
+    texel: u32,
+) -> Vec<u8> {
+    // 256 texels of 4 or 8 bytes is a row of 1024 or 2048: the 256-byte
+    // row alignment a copy asks for, as it stands.
+    let row = GI_ALBEDO_SIZE * texel;
     let layer_bytes = u64::from(row * GI_ALBEDO_SIZE);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("gi albedo read back"),
@@ -1006,7 +1194,7 @@ pub(crate) fn read_back_layers_with(
     });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: &array.texture,
+            texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -1035,18 +1223,32 @@ pub(crate) fn read_back_layers_with(
     rx.recv()
         .expect("map_async reported nothing")
         .expect("the gi albedo layers could not be read back");
-    let bytes = slice.get_mapped_range().expect("a mapped buffer");
-    let textures = bytes
-        .chunks_exact(layer_bytes as usize)
-        .map(|layer| bsengine_bake::BakeTexture {
-            width: GI_ALBEDO_SIZE,
-            height: GI_ALBEDO_SIZE,
-            texels: layer.as_chunks::<4>().0.to_vec(),
-        })
-        .collect();
-    (textures, indices)
+    slice.get_mapped_range().expect("a mapped buffer").to_vec()
 }
 
+/// An IEEE half's value.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let mantissa = f32::from(h & 0x3ff);
+    match exponent {
+        0 => sign * mantissa * 2f32.powi(-24),
+        31 if mantissa == 0.0 => sign * f32::INFINITY,
+        31 => f32::NAN,
+        e => sign * (1.0 + mantissa / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// The sRGB transfer function, as the GPU's `Rgba8UnormSrgb` encodes.
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// The array's entry in a tracer's bind group layout.
 pub(crate) fn array_layout_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,

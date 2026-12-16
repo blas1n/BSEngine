@@ -165,6 +165,7 @@ const TRACE_PASS_WGSL: &str = r#"
 @group(0) @binding(6) var<storage, read> instances: array<GiInstance>;
 @group(0) @binding(7) var gi_albedo: texture_2d_array<f32>;
 @group(0) @binding(8) var gi_albedo_sampler: sampler;
+@group(0) @binding(9) var gi_emission: texture_2d_array<f32>;
 // The prepass's depth, and its normals and roughness: the screen-space
 // trace's own bind groups.
 @group(1) @binding(0) var depth_tex: texture_2d<f32>;
@@ -537,6 +538,7 @@ fn make_layouts(device: &wgpu::Device) -> Layouts {
                 storage_layout_entry(6, fragment, true),
                 crate::gi_albedo::array_layout_entry(7, fragment),
                 crate::gi_albedo::sampler_layout_entry(8, fragment),
+                crate::gi_albedo::array_layout_entry(9, fragment),
             ],
         }),
         temporal: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1023,6 +1025,10 @@ impl RtReflections {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::Sampler(scene.albedo_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(scene.emission),
                 },
             ],
         });

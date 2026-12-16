@@ -808,6 +808,50 @@ fn the_bake_reads_a_texture_where_each_ray_lands() {
     }
 }
 
+/// `--bake` reads what a lit custom shader emits where each ray lands, as
+/// bright as it is: a floor whose `surface` glows 3 red on its -x half and 3
+/// green on its +x half lights the board over each with its own half's
+/// colour, at well over the 1 an sRGB byte holds. Its `Material` glows blue
+/// (and is black): a bake that read the material -- the shader not
+/// compiled yet when it gathered, or its layer's emission not read -- would
+/// store blue under both.
+#[test]
+fn the_bake_reads_a_lit_custom_shaders_emission() {
+    let boards = format!(
+        "{}\n    {}",
+        board("Left", -2.0, 0.5, 1.0),
+        board("Right", 2.0, 0.5, 1.0)
+    );
+    let floor = r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((scale: (8.0, 1.0, 8.0))), components: [("bsengine_core::material::Material", "(base_color: (0.0, 0.0, 0.0), emissive: (0.0, 0.0, 2.0))"), ("bsengine_core::custom_shader::CustomShader", "(path: \"assets/shaders/glow.wgsl\")"), ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)")]),"#;
+    let probe = Probe::with_scene("Indirect", &format!("{boards}\n    {floor}"));
+    write(
+        &probe.0.join("assets/shaders/glow.wgsl"),
+        "// bsengine: lit\n\
+         fn surface(in: VertOut) -> Surface {\n\
+         \x20   var s = material_surface(in);\n\
+         \x20   s.emissive = select(vec3<f32>(3.0, 0.0, 0.0), vec3<f32>(0.0, 3.0, 0.0), \
+         in.world_pos.x > 0.0);\n\
+         \x20   return s;\n\
+         }\n",
+    );
+    for backend in ["cpu", "gpu"] {
+        let (out, _) = probe.bake_on(backend);
+        assert_baked(&out);
+        let [lr, lg, lb] = probe.lightmap_mean("Left");
+        let [rr, rg, rb] = probe.lightmap_mean("Right");
+        assert!(
+            lr > 2.0 && lg < 0.35 * lr && rg > 2.0 && rr < 0.35 * rg,
+            "{backend}: the left board over red, the right over green, past 1: \
+             ({lr}, {lg}), ({rr}, {rg})\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            lb < 0.2 && rb < 0.2,
+            "{backend}: not the material's blue: {lb}, {rb}"
+        );
+    }
+}
+
 /// A terrain's painted layers reach the bake where each ray lands: a
 /// splatmap red on its left half and green on its right, a board over each
 /// stores its own half's colour -- the chunk's mix drawn into its uvs, as

@@ -1037,6 +1037,11 @@ pub enum GiAlbedoSource {
     /// terrain shader mixes them: the chunk drawn into its own uvs once
     /// (`gi_albedo`), so its layer is read through the uvs like any other.
     Splat(GiSplat),
+    /// A lit custom shader's `surface`, its albedo drawn into the renderer's
+    /// uvs once (`gi_albedo`, through the shader's own
+    /// `LitCustomPipelines::gi_albedo`), as a terrain chunk's mix is: the
+    /// colour the renderer is drawn with, which its `Material` is not.
+    Lit(GiLit),
 }
 
 /// A terrain chunk's surface, for [`GiAlbedoSource::Splat`]: what
@@ -1048,6 +1053,38 @@ pub struct GiSplat {
     /// The four layers' colours, read at the world position over
     /// `TILE_SIZE`, as the terrain shader reads them.
     pub layers: [u64; 4],
+}
+
+/// A renderer drawn by a lit custom shader, for [`GiAlbedoSource::Lit`]:
+/// what its draw call holds, which the layer is drawn with.
+///
+/// The layer is the renderer's own -- one per entity, not per shader: the
+/// surface may read the world position, the material's maps, the vertex
+/// attributes, so two renderers of one shader are two surfaces. Drawn where
+/// the renderer is the first time, and kept while it moves: Lumen's cards are
+/// likewise captured once and re-captured on a change to the material, not
+/// to the transform. A change of shader (a hot reload: its generation), of
+/// mesh, of material or of any of its textures is a change, and draws it
+/// again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GiLit {
+    /// [`lit_shader_key`] of the shader's path.
+    pub shader: u64,
+    /// The renderer, as `Entity::to_bits` gives it.
+    pub entity: u64,
+    /// The albedo texture group 3 binds, the draw call's third field.
+    pub texture: Option<u64>,
+    /// The rest of the material, group 1's and group 3's as the draw call
+    /// has them.
+    pub material: crate::surface::MaterialParams,
+}
+
+/// What [`GiLit::shader`] holds for the custom shader at `path`: the path's
+/// FNV-1a hash, which a `Copy` source can carry where the path cannot.
+pub fn lit_shader_key(path: &str) -> u64 {
+    path.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// A layer as `GiInstance::albedo.w` holds it: its value as a float, -1
@@ -2365,13 +2402,15 @@ impl RealtimeGi {
         probe_buffer: &wgpu::Buffer,
         grid: crate::surface::ProbeGridLayout,
         input: &RealtimeGiInput,
+        lit_surfaces: &dyn crate::gi_albedo::LitSurfaces,
         timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> Result<bool, usize> {
         // Each renderer's albedo texture, a layer of the array if it can
         // have one; where it has, its triangles carry the factor the texel
         // is multiplied by, and where not, its mean colour as before. A
         // terrain chunk's layer is drawn from its mesh where it is now, so
-        // what it wants names both.
+        // what it wants names both; a lit custom shader's from its mesh too,
+        // by `lit_surfaces`.
         let want = |texture: &Option<GiTexture>, mesh_id: u64, model: Mat4| {
             texture.map(|t| crate::gi_albedo::Want::new(t.source, mesh_id, model))
         };
@@ -2401,7 +2440,7 @@ impl RealtimeGi {
             .collect();
         let assigned = self
             .albedo
-            .update(device, queue, textures, registry, &wanted);
+            .update(device, queue, textures, registry, lit_surfaces, &wanted);
         let resolve =
             |albedo: Vec3, texture: Option<GiTexture>, mesh_id: u64, model: Mat4| match texture
                 .and_then(|t| {

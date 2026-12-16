@@ -1658,6 +1658,11 @@ struct VertOut {
 }
 @vertex
 fn vs_capture(in: VertIn) -> VertOut {
+    return capture_vertex(in);
+}
+// `vs_capture`'s body, which `vs_gi_albedo` (`gi_albedo_lit_wgsl`) starts
+// from too: an entry point cannot be called.
+fn capture_vertex(in: VertIn) -> VertOut {
     var out: VertOut;
     let world_pos4 = model_data.model * vec4<f32>(in.pos, 1.0);
     out.clip_pos = capture.view_proj * world_pos4;
@@ -1895,6 +1900,55 @@ fn surface(in: VertOut) -> Surface {
 "#
 );
 
+/// A lit custom shader's albedo drawn into its mesh's uvs, for a layer of
+/// `gi_albedo` (`LitCustomPipelines::gi_albedo`): what the realtime GI's
+/// tracers and the offline bake read where a ray lands, as they read a
+/// material's texture or a terrain chunk's painted mix. Unity's Meta pass,
+/// Godot's `bake_render_uv2` and Lumen's surface-cache cards draw the
+/// real material the same way; before this every custom-shaded surface
+/// bounced its `Material` -- a panel drawn green on screen lit the room
+/// with the colour its material happened to say.
+///
+/// Entry points of the capture module, which already has every name a lit
+/// `surface` reads (`PROBE_CAPTURE_LIT_WGSL`): one more pair of pipelines
+/// from a module the shader compiles anyway, checked by the same naga pass.
+///
+/// - The vertex stage puts each vertex at its uv (0, 0 the layer's top
+///   left, as `gi_albedo`'s blit and terrain chunks put it), everything
+///   else as the capture has it: the world position and normal where the
+///   renderer is when the layer is drawn.
+/// - The vertex colour is white. The tracers multiply each hit by the
+///   triangle's own vertex colour, as they do every layer (`hit_surface`);
+///   a surface that multiplies `in.col` -- `material_surface` does -- would
+///   otherwise have it twice.
+/// - The eye looks straight at each point, one unit off it along its
+///   normal, at the time the layer is drawn: a surface that reads
+///   `camera.cam_pos` (a rim, a fresnel) is drawn as seen head-on, as
+///   Lumen's cards are captured along their normal. The layer holds one
+///   colour per texel whatever direction a ray comes from.
+macro_rules! gi_albedo_lit_wgsl {
+    () => {
+        r#"
+@vertex
+fn vs_gi_albedo(in: VertIn) -> VertOut {
+    var out = capture_vertex(in);
+    out.clip_pos = vec4<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, 0.0, 1.0);
+    out.curr_clip = out.clip_pos;
+    out.prev_clip = out.clip_pos;
+    out.col = vec3<f32>(1.0, 1.0, 1.0);
+    return out;
+}
+@fragment
+fn fs_gi_albedo(in: VertOut) -> @location(0) vec4<f32> {
+    camera = capture_camera();
+    camera.cam_pos = in.world_pos + in.world_normal;
+    camera.cam_forward = -in.world_normal;
+    return vec4<f32>(surface(in).albedo, 1.0);
+}
+"#
+    };
+}
+
 /// [`capture_shading_wgsl`] for a lit custom shader: the material's maps,
 /// for the `material_surface` its `surface` starts from, and the author's
 /// `surface` itself put in front (`compile_and_store_shader`), as the opaque
@@ -1903,7 +1957,11 @@ fn surface(in: VertOut) -> Surface {
 /// not what it was drawn as -- so a probe lit or reflected a different
 /// surface from the one on screen, as it did a normal-mapped wall before
 /// the capture read the maps.
-const PROBE_CAPTURE_LIT_WGSL: &str = concat!(capture_shading_wgsl!(), material_surface_wgsl!());
+const PROBE_CAPTURE_LIT_WGSL: &str = concat!(
+    capture_shading_wgsl!(),
+    material_surface_wgsl!(),
+    gi_albedo_lit_wgsl!()
+);
 
 /// [`capture_shading_wgsl`] for the terrain: its layers, through the same
 /// `surface` the terrain's opaque pass shades ([`terrain_surface_wgsl`]).
@@ -2507,6 +2565,10 @@ struct CascadeUniformData {
 }
 
 /// Material parameters uploaded per draw call.
+///
+/// `Copy`, so a lit custom shader's GI layer can carry the material it is
+/// drawn with (`realtime_gi::GiLit`) as the draw calls do.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialParams {
     /// 0 = fully dielectric, 1 = fully metallic, PBR-style.
     pub metallic: f32,
@@ -3748,6 +3810,45 @@ fn capture_pipeline_desc<'a>(
     }
 }
 
+/// A lit custom shader's albedo into its mesh's uvs ([`gi_albedo_lit_wgsl`]),
+/// from the capture `module` and `layout`, as `gi_albedo` draws a terrain
+/// chunk's mix: into a layer of its array (its format), with no depth -- a
+/// mesh whose uvs overlap keeps whichever triangle came last -- and no
+/// culling, as a triangle laid out by its uvs faces either way.
+fn gi_albedo_lit_desc<'a>(
+    module: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::PipelineLayout,
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    wgpu::RenderPipelineDescriptor {
+        label: Some("lit custom gi albedo pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_gi_albedo"),
+            buffers: &MESH_VERTEX_BUFFERS[..1],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_gi_albedo"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: crate::gi_albedo::GI_ALBEDO_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    }
+}
+
 /// The opaque pass, for the standard material and a lit custom shader's
 /// `module` (see [`ssr_normal_desc`]).
 fn opaque_mesh_desc<'a>(
@@ -3970,6 +4071,157 @@ struct LitCustomPipelines {
     /// reading group 2 -- the lights, the decal buffer -- is refused whole
     /// already, by the reflections' prepass.)
     capture: Option<[std::sync::Arc<wgpu::RenderPipeline>; 2]>,
+    /// Its `surface`'s albedo drawn into a mesh's uvs, for the realtime
+    /// GI's and the bake's layer of it ([`gi_albedo_lit_wgsl`]): from the
+    /// capture's module, so `None` exactly when `capture` is, and the
+    /// renderer is then traced and baked as its `Material`.
+    gi_albedo: Option<std::sync::Arc<wgpu::RenderPipeline>>,
+    /// Which compile of the path this is, from the surface's own count
+    /// (`store_custom_pipeline`): a layer drawn from an older one is drawn
+    /// again, as a texture's is when its registry generation changes -- a
+    /// hot reload of the shader must not leave GI bouncing the old colour.
+    generation: u64,
+}
+
+/// What draws a lit custom shader's layer of `gi_albedo`
+/// ([`crate::gi_albedo::LitSurfaces`]) for the realtime GI and the bake: the
+/// shader's `LitCustomPipelines::gi_albedo`, bound as a probe capture binds
+/// its draw -- group 0 a capture uniform (the frame's time), group 1 the
+/// renderer's model and material, group 2 the lights, group 3 its maps --
+/// with uniforms of its own, so a layer drawn at any point of the frame
+/// reads none of the frame's slots. A layer is drawn once and kept, so the
+/// two small buffers it makes are made rarely.
+struct LitGiAlbedo<'a> {
+    pipelines: &'a std::collections::HashMap<String, LitCustomPipelines>,
+    /// Prepared for every lit source before the array updates
+    /// (`prepare_lit_gi_groups`): otherwise a renderer the camera culled
+    /// this frame would bind the default group and keep its layer white.
+    material_textures: &'a crate::material_textures::MaterialTextures,
+    textures: Option<&'a crate::texture::GpuTextureRegistry>,
+    light_bind_group: &'a wgpu::BindGroup,
+    time: f32,
+}
+
+impl LitGiAlbedo<'_> {
+    fn pipelines_of(&self, shader: u64) -> Option<&LitCustomPipelines> {
+        // A handful of shaders: found by key rather than kept in a second
+        // map that would have to follow every store and removal.
+        self.pipelines
+            .iter()
+            .find(|(path, _)| crate::realtime_gi::lit_shader_key(path) == shader)
+            .map(|(_, l)| l)
+    }
+}
+
+impl crate::gi_albedo::LitSurfaces for LitGiAlbedo<'_> {
+    fn generation(&self, shader: u64) -> Option<u64> {
+        let lit = self.pipelines_of(shader)?;
+        lit.gi_albedo.as_ref()?;
+        Some(lit.generation)
+    }
+
+    fn draw(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        lit: &crate::realtime_gi::GiLit,
+        mesh: &crate::mesh::GpuMesh,
+        model: Mat4,
+        target: &wgpu::TextureView,
+    ) -> bool {
+        use wgpu::util::DeviceExt;
+        let Some(pipeline) = self
+            .pipelines_of(lit.shader)
+            .and_then(|l| l.gi_albedo.as_ref())
+        else {
+            return false;
+        };
+        let m = &lit.material;
+        // The capture's camera fields are `fs_gi_albedo`'s to set; the
+        // time is the one thing the layer takes from the frame.
+        let capture = ProbeCaptureUniformData {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            probe_pos: [0.0; 3],
+            cascade_layer: 0,
+            face_forward: [0.0, 0.0, -1.0],
+            time: self.time,
+        };
+        // As the opaque pass fills it, but with no lightmap: an albedo is
+        // what the light is made from, not lit by it.
+        let normal_scale = match m.normal_texture {
+            Some(id) if self.textures.is_some_and(|r| r.generation(id).is_some()) => m.normal_scale,
+            _ => 0.0,
+        };
+        let model_data = ModelUniformData {
+            model: model.to_cols_array_2d(),
+            prev_model: model.to_cols_array_2d(),
+            metallic: m.metallic,
+            roughness: m.roughness,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            emissive: m.emissive.to_array(),
+            _pad2: 0.0,
+            base_color: m.base_color.to_array(),
+            opacity: m.opacity,
+            lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
+            lightmap_layer: -1.0,
+            normal_scale,
+            occlusion_strength: m.occlusion_strength,
+            lightmap_directional: 0.0,
+        };
+        let uniform_group = |group: u32, label: &str, contents: &[u8]| {
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipeline.get_bind_group_layout(group),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            })
+        };
+        let capture_group =
+            uniform_group(0, "lit gi albedo capture", bytemuck::cast_slice(&[capture]));
+        let model_group = uniform_group(
+            1,
+            "lit gi albedo model",
+            bytemuck::cast_slice(&[model_data]),
+        );
+        let material_group = self
+            .material_textures
+            .group(material_texture_ids(lit.texture, m), self.textures);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lit gi albedo"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &capture_group, &[0]);
+        pass.set_bind_group(1, &model_group, &[0]);
+        pass.set_bind_group(2, self.light_bind_group, &[]);
+        pass.set_bind_group(3, material_group, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        true
+    }
 }
 
 /// Everything one custom shader draws with, made together from one module.
@@ -4051,23 +4303,28 @@ impl CustomShaderJob {
                 &shader,
                 &self.pipeline_layout,
             );
-            let capture = self.capture.as_ref().map(|(wgsl, layout)| {
-                let module = crate::pipeline_cache::create_shader_module(
-                    &self.device,
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some("lit custom capture shader"),
-                        source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-                    },
-                );
-                [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
-                    make(&capture_pipeline_desc(
-                        "lit custom capture pipeline",
-                        &module,
-                        layout,
-                        front_face,
-                    ))
+            let (capture, gi_albedo) = self
+                .capture
+                .as_ref()
+                .map(|(wgsl, layout)| {
+                    let module = crate::pipeline_cache::create_shader_module(
+                        &self.device,
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some("lit custom capture shader"),
+                            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                        },
+                    );
+                    let capture = [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
+                        make(&capture_pipeline_desc(
+                            "lit custom capture pipeline",
+                            &module,
+                            layout,
+                            front_face,
+                        ))
+                    });
+                    (capture, make(&gi_albedo_lit_desc(&module, layout)))
                 })
-            });
+                .unzip();
             LitCustomPipelines {
                 ssr_normal: make(&ssr_normal_desc(
                     "lit custom ssr normal pipeline",
@@ -4077,6 +4334,9 @@ impl CustomShaderJob {
                 transparent: make(&transparent_desc),
                 transparent_msaa: make_msaa(&transparent_desc),
                 capture,
+                gi_albedo,
+                // Stamped when stored (`store_custom_pipeline`).
+                generation: 0,
             }
         });
         CustomShaderPipelines {
@@ -4400,6 +4660,8 @@ pub struct WgpuSurface {
     custom_pipelines_msaa: std::collections::HashMap<String, std::sync::Arc<wgpu::RenderPipeline>>,
     /// The custom shaders that are lit, by the same path.
     lit_custom_pipelines: std::collections::HashMap<String, LitCustomPipelines>,
+    /// Lit shaders stored so far, each stamping its `LitCustomPipelines::generation`.
+    lit_shader_compiles: u64,
     /// Custom shaders whose device verdict has not arrived: see
     /// [`Self::compile_and_store_shader`] and
     /// [`Self::settle_custom_shaders`].
@@ -7127,6 +7389,7 @@ impl WgpuSurface {
             custom_pipelines: std::collections::HashMap::new(),
             custom_pipelines_msaa: std::collections::HashMap::new(),
             lit_custom_pipelines: std::collections::HashMap::new(),
+            lit_shader_compiles: 0,
             pending_custom_shaders: Vec::new(),
             post_process,
             // No frame has been rendered yet, so there is no previous
@@ -8693,6 +8956,82 @@ impl WgpuSurface {
             .unwrap_or_default()
     }
 
+    /// Whether the custom shader at `path` is lit and its albedo can be
+    /// drawn into a GI layer ([`crate::realtime_gi::GiAlbedoSource::Lit`]):
+    /// compiled, and its `surface` one the capture's module compiles. Until
+    /// then -- and for an unlit shader -- GI reads the renderer as its
+    /// `Material`, the texture layer included, as it did before; a source
+    /// that named the shader would instead have no layer at all while it
+    /// compiled.
+    pub fn lit_shader_has_gi_albedo(&self, path: &str) -> bool {
+        self.lit_custom_pipelines
+            .get(path)
+            .is_some_and(|l| l.gi_albedo.is_some())
+    }
+
+    /// Builds, for each lit custom shader's source in `input`, the material
+    /// group its layer binds: the opaque pass prepares the groups of the
+    /// renderers it draws, and a renderer out of view would otherwise be
+    /// drawn into its layer with the default group -- white -- and kept so.
+    fn prepare_lit_gi_groups(
+        &mut self,
+        input: &crate::realtime_gi::RealtimeGiInput,
+        tex_registry: Option<&crate::texture::GpuTextureRegistry>,
+    ) {
+        let lits = input
+            .statics
+            .iter()
+            .map(|s| s.texture)
+            .chain(input.dynamics.iter().map(|d| d.texture))
+            .filter_map(|t| match t?.source {
+                crate::realtime_gi::GiAlbedoSource::Lit(lit) => Some(lit),
+                _ => None,
+            });
+        for lit in lits {
+            self.material_textures.prepare(
+                &self.device,
+                material_texture_ids(lit.texture, &lit.material),
+                tex_registry,
+            );
+        }
+    }
+
+    /// [`crate::gi_albedo::read_back_layers`] for the offline bake, with a
+    /// lit custom shader's layer drawn as the realtime GI draws it -- through
+    /// the shader's own `surface` -- so a lightmap and the realtime probes
+    /// beside it bounce the same colour off it.
+    pub fn read_back_gi_layers(
+        &mut self,
+        textures: &crate::texture::GpuTextureRegistry,
+        meshes: &GpuMeshRegistry,
+        sources: &[crate::gi_albedo::LayerSource],
+    ) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
+        for source in sources {
+            if let crate::realtime_gi::GiAlbedoSource::Lit(lit) = source.source {
+                self.material_textures.prepare(
+                    &self.device,
+                    material_texture_ids(lit.texture, &lit.material),
+                    Some(textures),
+                );
+            }
+        }
+        let lit_surfaces = LitGiAlbedo {
+            pipelines: &self.lit_custom_pipelines,
+            material_textures: &self.material_textures,
+            textures: Some(textures),
+            light_bind_group: &self.light_bind_group,
+            time: self.capture_time,
+        };
+        crate::gi_albedo::read_back_layers_with(
+            &self.device,
+            &self.queue,
+            textures,
+            meshes,
+            &lit_surfaces,
+            sources,
+        )
+    }
+
     /// Whether the probe grid holds a baked volume, for the same reason.
     #[doc(hidden)]
     pub fn has_baked_probe_volume(&self) -> bool {
@@ -9515,6 +9854,14 @@ impl WgpuSurface {
                         end_of_pass_write_index: Some(idx * 2 + 1),
                     })
             }
+            self.prepare_lit_gi_groups(&input, tex_registry);
+            let lit_surfaces = LitGiAlbedo {
+                pipelines: &self.lit_custom_pipelines,
+                material_textures: &self.material_textures,
+                textures: tex_registry,
+                light_bind_group: &self.light_bind_group,
+                time: self.capture_time,
+            };
             let device = &self.device;
             let gi = self
                 .realtime_gi
@@ -9528,6 +9875,7 @@ impl WgpuSurface {
                 &self.probe_buffer,
                 grid,
                 &input,
+                &lit_surfaces,
                 timestamps(timed, self.timestamp_query_set.as_ref()),
             ) {
                 Ok(dispatched) => dispatched,
@@ -9546,6 +9894,15 @@ impl WgpuSurface {
                                 &self.probe_buffer,
                                 grid,
                                 &input,
+                                // Again: growing the buffer took the surface
+                                // whole, which the first one borrowed.
+                                &LitGiAlbedo {
+                                    pipelines: &self.lit_custom_pipelines,
+                                    material_textures: &self.material_textures,
+                                    textures: tex_registry,
+                                    light_bind_group: &self.light_bind_group,
+                                    time: self.capture_time,
+                                },
                                 timestamps(timed, self.timestamp_query_set.as_ref()),
                             ),
                             Ok(true)
@@ -12403,7 +12760,9 @@ impl WgpuSurface {
         // Replaced or removed with the rest: a shader edited from lit to unlit
         // must not keep drawing its reflections' prepass from the old source.
         match lit_pipelines {
-            Some(l) => {
+            Some(mut l) => {
+                self.lit_shader_compiles += 1;
+                l.generation = self.lit_shader_compiles;
                 self.lit_custom_pipelines.insert(path.to_string(), l);
             }
             None => {

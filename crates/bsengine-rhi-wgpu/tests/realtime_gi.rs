@@ -5153,6 +5153,22 @@ const MATERIAL_SHADER: &str = "// bsengine: lit\n\
     \x20   return material_surface(in);\n\
     }\n";
 
+/// A lit custom shader that is its material's surface, emitting `left` where
+/// the world's x < 0 and `right` past it -- radiance, unclamped.
+fn glow_shader(left: [f32; 3], right: [f32; 3]) -> String {
+    let v = |c: [f32; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", c[0], c[1], c[2]);
+    format!(
+        "// bsengine: lit\n\
+         fn surface(in: VertOut) -> Surface {{\n\
+         \x20   var s = material_surface(in);\n\
+         \x20   s.emissive = select({}, {}, in.world_pos.x > 0.0);\n\
+         \x20   return s;\n\
+         }}\n",
+        v(left),
+        v(right)
+    )
+}
+
 /// What a renderer drawn by the lit custom shader at `path` gives the
 /// realtime GI: the shader's surface, drawn with `material` and `texture`.
 fn lit_texture(
@@ -5499,17 +5515,252 @@ fn the_bake_reads_a_lit_layer_as_the_realtime_gi_draws_it() {
         &[source],
     );
     assert_eq!(without, vec![None], "no surface, no layer");
-    let (layers, indices) =
-        s.scene
-            .surface
-            .read_back_gi_layers(&s.scene.textures, &s.scene.registry, &[source]);
-    assert_eq!(indices, vec![Some(0)], "the floor's layer");
-    let layer = &layers[0];
+    let read = s
+        .scene
+        .surface
+        .read_back_gi_layers(&s.scene.textures, &s.scene.registry, &[source]);
+    assert_eq!(read.indices, vec![Some(0)], "the floor's layer");
+    let layer = &read.textures[0];
     let size = layer.width;
     let at = |u: f32| layer.texels[((size / 2) * size + (u * size as f32) as u32) as usize];
     let (left, right) = (at(0.25), at(0.75));
     assert!(
         left[0] > 200 && left[1] < 20 && right[1] > 200 && right[0] < 20,
         "red where x < 0, green past it: {left:?}, {right:?}"
+    );
+}
+
+// ---- a lit custom shader's emission ------------------------------------------
+
+/// The emission a [`lit_texture`] is drawn with: its material's.
+fn with_emissive(
+    mut texture: bsengine_rhi_wgpu::realtime_gi::GiTexture,
+    emissive: Vec3,
+) -> bsengine_rhi_wgpu::realtime_gi::GiTexture {
+    if let bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Lit(lit) = &mut texture.source {
+        lit.material.emissive = emissive;
+    }
+    texture
+}
+
+/// A lit custom shader's floor lights a black room with what its `surface`
+/// emits where each ray lands, at its own strength: 4 red where x < 0, 2.5
+/// green past it -- not its `Material`'s blue emission (the mean it emits
+/// where it has no layer, so any blue means the layer was not read), and
+/// not clamped at 1, which an sRGB layer would do: the probe over the red
+/// half sees most of its hemisphere red, so it gets well over 1.
+///
+/// A material texture elsewhere takes the array's first layer (textures
+/// come first), so the floor's is the second, and the emission array has to
+/// have grown to it: a tracer that read layer 0, or an array left at one
+/// layer, would see the texture's nothing.
+///
+/// Static and moving: the moving floor is built 50 units off and placed
+/// back by its model, as in the albedo's test.
+#[test]
+fn a_lit_custom_shaders_emission_lights_the_room_as_bright_as_it_is() {
+    let blue = Vec3::new(0.0, 0.0, 1.0);
+    for moving in [false, true] {
+        let mut s = GiScene::new(Vec3::ZERO);
+        let path = "shaders/glow.wgsl";
+        compile_shader(&mut s, path, &glow_shader([4.0, 0.0, 0.0], [0.0, 2.5, 0.0]));
+        let grey = halves_texture(&mut s, [128; 3], [128; 3]);
+        s.add_textured(
+            quad_corners(Vec3::new(100.0, -100.0, 100.0), Vec3::X, Vec3::Z),
+            Vec3::ONE,
+            grey,
+            Vec3::splat(0.2),
+        );
+        let off = Vec3::new(-50.0, 0.0, 0.0);
+        let (corners, model) = if moving {
+            (floor_quad().map(|p| p + off), Mat4::from_translation(-off))
+        } else {
+            (floor_quad(), Mat4::IDENTITY)
+        };
+        s.add_lit(
+            corners,
+            model,
+            moving,
+            with_emissive(lit_texture(path, 1, None, Vec3::ZERO), blue),
+            Vec3::ZERO,
+        );
+        if moving {
+            s.dynamics[0].emissive = blue;
+        } else {
+            s.statics[1].emissive = blue;
+        }
+        let input = s.input(floor_volume(), 0.0, 1 << 20);
+        s.run(&input, 6);
+        let stats = s.scene.surface.gi_albedo_stats();
+        assert_eq!(
+            (stats.live, stats.lits_drawn),
+            (2, 1),
+            "premise: the texture's layer and the floor's, the floor's drawn once"
+        );
+        let (left, right) = (s.irradiance(0, Vec3::NEG_Y), s.irradiance(1, Vec3::NEG_Y));
+        assert!(
+            left.x > 3.0 * left.y && right.y > 3.0 * right.x,
+            "moving: {moving}: red glow under the left probe, green under the right: \
+             {left}, {right}"
+        );
+        assert!(
+            left.x > 2.5 && right.y > 1.6,
+            "moving: {moving}: as bright as the surface emits, past 1: {left}, {right}"
+        );
+        assert!(
+            left.z < 0.05 && right.z < 0.05,
+            "moving: {moving}: not the material's blue: {left}, {right}"
+        );
+    }
+}
+
+/// A lit renderer's emission is its material's as its `surface` draws it --
+/// `material_surface` reads the material's emissive (group 1) -- and its
+/// material's emissive map is not asked for a layer of its own: the
+/// surface's emission is the whole of it. Uniform emission over the floor
+/// lights the probe above with that emission, as
+/// `a_texture_that_is_albedo_and_emissive_map_is_one_layer` measures.
+#[test]
+fn a_lit_renderers_emission_is_its_materials_through_its_surface() {
+    let glow = Vec3::new(1.5, 0.5, 0.0);
+    let mut s = GiScene::new(Vec3::ZERO);
+    let path = "shaders/material.wgsl";
+    compile_shader(&mut s, path, MATERIAL_SHADER);
+    let green = halves_texture(&mut s, [0, 255, 0], [0, 255, 0]);
+    s.add_lit(
+        floor_quad(),
+        Mat4::IDENTITY,
+        false,
+        with_emissive(lit_texture(path, 1, None, Vec3::ZERO), glow),
+        Vec3::ZERO,
+    );
+    s.statics[0].emissive_map = Some(bsengine_rhi_wgpu::realtime_gi::GiEmissiveMap {
+        id: green,
+        emissive: Vec3::ONE,
+    });
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    assert_eq!(
+        s.scene.surface.gi_albedo_stats().live,
+        1,
+        "the floor's layer alone, no layer for the material's map"
+    );
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        (below - glow).abs().max_element() < 0.05,
+        "the material's emission, through the surface: {below} vs {glow}"
+    );
+}
+
+/// A lit renderer with no layer -- its shader never compiled -- emits its
+/// renderer's mean emission, as it bounces its mean colour: yellow, not
+/// nothing.
+#[test]
+fn a_lit_source_without_a_layer_emits_the_renderers_mean() {
+    let mean = Vec3::new(1.0, 1.0, 0.0);
+    let mut s = GiScene::new(Vec3::ZERO);
+    s.add_lit(
+        floor_quad(),
+        Mat4::IDENTITY,
+        false,
+        lit_texture("shaders/never.wgsl", 1, None, Vec3::ZERO),
+        Vec3::ZERO,
+    );
+    s.statics[0].emissive = mean;
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 3);
+    assert_eq!(
+        s.scene.surface.gi_albedo_stats().live,
+        0,
+        "premise: no layer"
+    );
+    let below = s.irradiance(0, Vec3::NEG_Y);
+    assert!(
+        (below - mean).abs().max_element() < 0.05,
+        "the mean's yellow: {below}"
+    );
+}
+
+/// A ray-traced reflection sees what a lit custom shader emits: a panel
+/// behind the camera whose `surface` glows red, its material dark, turns
+/// the mirror red. The reflections' tracer reads the emission array as the
+/// probes' does.
+#[test]
+fn a_reflection_shows_a_lit_custom_shaders_emission() {
+    let rt = Some(bsengine_core::RayTracedReflections::default());
+    let mut room = MirrorRoom::new(Behind::Grey, false, false);
+    let without = MirrorRoom::new(Behind::Grey, false, false).centre(rt, false);
+    let path = "shaders/glow.wgsl";
+    compile_shader(
+        &mut room.s,
+        path,
+        &glow_shader([3.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+    );
+    room.s.add_lit(
+        quad_corners(Vec3::new(1.0, -1.0, 0.0), Vec3::NEG_X * 2.0, Vec3::Y * 2.0),
+        Mat4::from_translation(Vec3::new(0.0, 1.5, 2.8)),
+        false,
+        lit_texture(path, 1, None, Vec3::splat(0.1)),
+        Vec3::splat(0.1),
+    );
+    let glowing = room.centre(rt, false);
+    assert!(
+        red_bias(glowing) > red_bias(without) + 60,
+        "the panel's glow is in the mirror: {without:?} -> {glowing:?}"
+    );
+}
+
+/// The bake reads a lit layer's emission as the realtime GI draws it: as a
+/// texture after the albedo layers, divided by its brightest channel, which
+/// comes back as the factor -- 4, the red half's -- so the green half's 2.5
+/// is 0.625 of it (sRGB 207). A lit source that emits nothing has a factor
+/// of 0 and no texture, and a texture source has no emission at all.
+#[test]
+fn the_bake_reads_a_lit_layers_emission_scaled_to_its_brightest() {
+    let mut s = GiScene::new(Vec3::ZERO);
+    let (glow, dark) = ("shaders/glow.wgsl", "shaders/material.wgsl");
+    compile_shader(&mut s, glow, &glow_shader([4.0, 0.0, 0.0], [0.0, 2.5, 0.0]));
+    compile_shader(&mut s, dark, MATERIAL_SHADER);
+    let grey = halves_texture(&mut s, [128; 3], [128; 3]);
+    let mesh_id = s.scene.push_quad_uv(floor_quad());
+    let lit = |path: &str, entity: u64| bsengine_rhi_wgpu::gi_albedo::LayerSource {
+        source: lit_texture(path, entity, None, Vec3::ONE).source,
+        mesh_id,
+        model: Mat4::IDENTITY,
+    };
+    let sources = [
+        lit(glow, 1),
+        lit(dark, 2),
+        bsengine_rhi_wgpu::gi_albedo::LayerSource {
+            source: bsengine_rhi_wgpu::realtime_gi::GiAlbedoSource::Texture(grey),
+            mesh_id: 0,
+            model: Mat4::IDENTITY,
+        },
+    ];
+    let read = s
+        .scene
+        .surface
+        .read_back_gi_layers(&s.scene.textures, &s.scene.registry, &sources);
+    assert!(
+        read.indices.iter().all(Option::is_some),
+        "premise: every source has a layer: {:?}",
+        read.indices
+    );
+    assert_eq!(
+        read.emission[1],
+        Some((bsengine_bake::NO_TEXTURE, 0.0)),
+        "the dark one"
+    );
+    assert_eq!(read.emission[2], None, "a texture emits nothing of its own");
+    let (texture, factor) = read.emission[0].expect("the glowing one's emission");
+    assert!((factor - 4.0).abs() < 1e-3, "the red half's 4: {factor}");
+    assert_eq!(texture as usize, 3, "after the three albedo layers");
+    let layer = &read.textures[texture as usize];
+    let size = layer.width;
+    let at = |u: f32| layer.texels[((size / 2) * size + (u * size as f32) as u32) as usize];
+    let (left, right) = (at(0.25), at(0.75));
+    assert!(
+        left[0] == 255 && left[1] == 0 && right[0] == 0 && (204..=210).contains(&right[1]),
+        "red at full, green at 0.625 of it: {left:?}, {right:?}"
     );
 }

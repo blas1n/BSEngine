@@ -311,6 +311,25 @@ fn compile_status(result: Result<(), String>) -> CompileStatus {
 #[derive(bevy_ecs::prelude::Resource, Default)]
 struct PendingShaders(std::collections::HashMap<String, PendingShader>);
 
+/// Whether the custom shader at `path` is still on its way to the surface:
+/// not requested yet, or its source loaded (or loading) and not compiled.
+/// `false` once it was handed to the surface -- whose own
+/// `custom_shader_pending` says whether the device has answered -- and for
+/// a source that could not load or did not compile, which never will.
+///
+/// For `--bake`, which waits for every static renderer's shader as it waits
+/// for its textures: a lit shader's GI layer is drawn only once it is
+/// compiled, and a bake taken before reads its `Material` instead.
+pub fn custom_shader_loading(world: &bevy_ecs::world::World, path: &str) -> bool {
+    match world
+        .get_resource::<PendingShaders>()
+        .and_then(|p| p.0.get(path))
+    {
+        None => true,
+        Some(entry) => !entry.slot.gave_up() && entry.compile == CompileStatus::NotYet,
+    }
+}
+
 /// Hands the project's UI fonts to the renderer: once the surface exists,
 /// again whenever the resource changes, and whenever the locale switches to
 /// one with other fonts ([`bsengine_core::UiFonts::for_locale`]) -- so a

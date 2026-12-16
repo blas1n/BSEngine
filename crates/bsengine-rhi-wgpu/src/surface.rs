@@ -1938,12 +1938,23 @@ fn vs_gi_albedo(in: VertIn) -> VertOut {
     out.col = vec3<f32>(1.0, 1.0, 1.0);
     return out;
 }
+// The albedo, and what it emits as radiance, unclamped (`gi_albedo`'s
+// emission array): a surface emitting 4 lights the room four times as much
+// as one emitting 1.
+struct GiAlbedoOut {
+    @location(0) albedo: vec4<f32>,
+    @location(1) emission: vec4<f32>,
+};
 @fragment
-fn fs_gi_albedo(in: VertOut) -> @location(0) vec4<f32> {
+fn fs_gi_albedo(in: VertOut) -> GiAlbedoOut {
     camera = capture_camera();
     camera.cam_pos = in.world_pos + in.world_normal;
     camera.cam_forward = -in.world_normal;
-    return vec4<f32>(surface(in).albedo, 1.0);
+    let s = surface(in);
+    var out: GiAlbedoOut;
+    out.albedo = vec4<f32>(s.albedo, 1.0);
+    out.emission = vec4<f32>(s.emissive, 1.0);
+    return out;
 }
 "#
     };
@@ -3831,11 +3842,18 @@ fn gi_albedo_lit_desc<'a>(
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some("fs_gi_albedo"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: crate::gi_albedo::GI_ALBEDO_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: crate::gi_albedo::GI_ALBEDO_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: crate::gi_albedo::GI_EMISSION_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -4128,6 +4146,7 @@ impl crate::gi_albedo::LitSurfaces for LitGiAlbedo<'_> {
         mesh: &crate::mesh::GpuMesh,
         model: Mat4,
         target: &wgpu::TextureView,
+        emission: &wgpu::TextureView,
     ) -> bool {
         use wgpu::util::DeviceExt;
         let Some(pipeline) = self
@@ -4198,15 +4217,17 @@ impl crate::gi_albedo::LitSurfaces for LitGiAlbedo<'_> {
             .group(material_texture_ids(lit.texture, m), self.textures);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lit gi albedo"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[target, emission].map(|view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            }),
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -8999,13 +9020,14 @@ impl WgpuSurface {
     /// [`crate::gi_albedo::read_back_layers`] for the offline bake, with a
     /// lit custom shader's layer drawn as the realtime GI draws it -- through
     /// the shader's own `surface` -- so a lightmap and the realtime probes
-    /// beside it bounce the same colour off it.
+    /// beside it bounce the same colour off it, and its emission read back
+    /// ([`crate::gi_albedo::ReadBackLayers::emission`]) so they glow alike.
     pub fn read_back_gi_layers(
         &mut self,
         textures: &crate::texture::GpuTextureRegistry,
         meshes: &GpuMeshRegistry,
         sources: &[crate::gi_albedo::LayerSource],
-    ) -> (Vec<bsengine_bake::BakeTexture>, Vec<Option<u32>>) {
+    ) -> crate::gi_albedo::ReadBackLayers {
         for source in sources {
             if let crate::realtime_gi::GiAlbedoSource::Lit(lit) = source.source {
                 self.material_textures.prepare(
@@ -12831,6 +12853,13 @@ impl WgpuSurface {
     /// In a browser, not until the device's verdict on it has arrived.
     pub fn has_custom_shader(&self, path: &str) -> bool {
         self.custom_pipelines.contains_key(path)
+    }
+
+    /// Whether a source for `path` was handed to the device and its verdict
+    /// has not been settled yet: a frame (or [`Self::finish_custom_shaders`])
+    /// will store it or drop it.
+    pub fn custom_shader_pending(&self, path: &str) -> bool {
+        self.pending_custom_shaders.iter().any(|p| p.path == path)
     }
 
     /// Compiles a standalone WGSL source string into a shader module, without

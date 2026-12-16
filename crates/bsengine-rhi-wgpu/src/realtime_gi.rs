@@ -523,6 +523,12 @@ fn instance_ray(i: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> InstanceRay {
 // map has no layer. Without it a panel whose map lights a thin stripe glowed
 // over its whole face at the stripe's share of the brightness.
 //
+// A lit custom shader's emission is a layer of `gi_emission` instead
+// (`crate::gi_albedo`'s emission array, half floats, as bright as the
+// shader made it): its emissive layer is `GI_EMISSION_LAYER` or more, the
+// layer that much less, and the factor is 1. Before it the shader's glow
+// was its material's.
+//
 // The level of the layer is the ray's footprint there, by ray cones
 // (Akenine-Moller et al., Ray Tracing Gems ch. 20, as UE's and DXR's
 // samples choose it): `cone` is the width of the ray's cone at `o` and the
@@ -536,8 +542,10 @@ fn instance_ray(i: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> InstanceRay {
 // its ray is: a probe's ray stands for its share of the sphere, a
 // reflection's for the pixel it was traced from.
 //
-// The includer declares `gi_albedo: texture_2d_array<f32>` and
-// `gi_albedo_sampler: sampler`, as it declares `instances` and `tris`.
+// The includer declares `gi_albedo: texture_2d_array<f32>`,
+// `gi_emission: texture_2d_array<f32>` and `gi_albedo_sampler: sampler`, as
+// it declares `instances` and `tris`.
+const GI_EMISSION_LAYER: f32 = 64.0;
 struct HitSurface {
     n: vec3<f32>,
     albedo: vec3<f32>,
@@ -632,7 +640,11 @@ fn hit_surface(hit: Hit, o: vec3<f32>, d: vec3<f32>, cone: vec2<f32>) -> HitSurf
             let texel = textureSampleLevel(gi_albedo, gi_albedo_sampler, uv, i32(layer + 0.5), lod);
             albedo = albedo * texel.rgb;
         }
-        if emissive_layer >= 0.0 {
+        if emissive_layer >= GI_EMISSION_LAYER {
+            let texel = textureSampleLevel(gi_emission, gi_albedo_sampler, uv,
+                i32(emissive_layer - GI_EMISSION_LAYER + 0.5), lod);
+            emissive = emissive * texel.rgb;
+        } else if emissive_layer >= 0.0 {
             let texel = textureSampleLevel(
                 gi_albedo, gi_albedo_sampler, uv, i32(emissive_layer + 0.5), lod);
             emissive = emissive * texel.rgb;
@@ -677,6 +689,7 @@ struct GiParams {
 @group(0) @binding(6) var<storage, read> instances: array<GiInstance>;
 @group(0) @binding(7) var gi_albedo: texture_2d_array<f32>;
 @group(0) @binding(8) var gi_albedo_sampler: sampler;
+@group(0) @binding(9) var gi_emission: texture_2d_array<f32>;
 
 // How many of `instances` this update traces: the hooks in
 // [`INSTANCES_WGSL`] ask, and each shader that includes them answers.
@@ -1855,6 +1868,8 @@ pub(crate) struct TraceScene<'a> {
     /// The albedo textures' array and its sampler ([`crate::gi_albedo`]).
     pub(crate) albedo: &'a wgpu::TextureView,
     pub(crate) albedo_sampler: &'a wgpu::Sampler,
+    /// The lit renderers' emission beside it (`gi_albedo`'s emission array).
+    pub(crate) emission: &'a wgpu::TextureView,
 }
 
 /// One device's layout and pipelines.
@@ -1893,6 +1908,7 @@ fn shared(device: &Arc<wgpu::Device>) -> (Arc<wgpu::BindGroupLayout>, Arc<Mutex<
                 storage_layout_entry(6, compute, true),
                 crate::gi_albedo::array_layout_entry(7, compute),
                 crate::gi_albedo::sampler_layout_entry(8, compute),
+                crate::gi_albedo::array_layout_entry(9, compute),
             ],
         }),
     );
@@ -2033,6 +2049,7 @@ impl RealtimeGi {
             instance_count: self.instances_traced,
             albedo: self.albedo.view(),
             albedo_sampler: self.albedo.sampler(),
+            emission: self.albedo.emission_view(),
         })
     }
 
@@ -2415,8 +2432,15 @@ impl RealtimeGi {
             texture.map(|t| crate::gi_albedo::Want::new(t.source, mesh_id, model))
         };
         // An emissive map is a texture like any albedo one, and shares its
-        // layer with every other use of the same texture.
-        let want_emissive = |map: &Option<GiEmissiveMap>| {
+        // layer with every other use of the same texture. A lit renderer's
+        // emission is its own layer's (`resolve_emissive`), so its material's
+        // map is not asked for: where its layer is missing it emits the
+        // material's mean, as its albedo is the material's mean then.
+        let is_lit = |texture: &Option<GiTexture>| matches!(texture, Some(t) if matches!(t.source, GiAlbedoSource::Lit(_)));
+        let want_emissive = |texture: &Option<GiTexture>, map: &Option<GiEmissiveMap>| {
+            if is_lit(texture) {
+                return None;
+            }
             map.map(|m| {
                 crate::gi_albedo::Want::new(GiAlbedoSource::Texture(m.id), 0, Mat4::IDENTITY)
             })
@@ -2427,13 +2451,13 @@ impl RealtimeGi {
             .flat_map(|s| {
                 [
                     want(&s.texture, s.mesh_id, s.model),
-                    want_emissive(&s.emissive_map),
+                    want_emissive(&s.texture, &s.emissive_map),
                 ]
             })
             .chain(input.dynamics.iter().flat_map(|d| {
                 [
                     want(&d.texture, d.mesh_id, d.model),
-                    want_emissive(&d.emissive_map),
+                    want_emissive(&d.texture, &d.emissive_map),
                 ]
             }))
             .flatten()
@@ -2450,20 +2474,36 @@ impl RealtimeGi {
                 Some((factor, layer)) => (factor, layer),
                 None => (albedo, bsengine_bake::NO_TEXTURE),
             };
-        let resolve_emissive =
-            |emissive: Vec3, map: Option<GiEmissiveMap>| match map.and_then(|m| {
-                let key = want_emissive(&Some(m)).expect("a map").key();
+        // A lit renderer with a layer emits that layer of the emission
+        // array, times 1 (`hit_surface`'s `GI_EMISSION_LAYER`); any other
+        // renderer its map's layer times the material's factor, or its mean.
+        let resolve_emissive = |emissive: Vec3,
+                                texture: Option<GiTexture>,
+                                map: Option<GiEmissiveMap>,
+                                mesh_id: u64,
+                                model: Mat4| {
+            if let Some(t) = texture.filter(|t| matches!(t.source, GiAlbedoSource::Lit(_))) {
+                let key = crate::gi_albedo::Want::new(t.source, mesh_id, model).key();
+                return match assigned.get(&key) {
+                    Some(&layer) => (Vec3::ONE, crate::gi_albedo::GI_EMISSION_LAYER_BASE + layer),
+                    None => (emissive, bsengine_bake::NO_TEXTURE),
+                };
+            }
+            match map.and_then(|m| {
+                let key = want_emissive(&None, &Some(m)).expect("a map").key();
                 Some((m.emissive, *assigned.get(&key)?))
             }) {
                 Some((factor, layer)) => (factor, layer),
                 None => (emissive, bsengine_bake::NO_TEXTURE),
-            };
+            }
+        };
         let (statics, static_layers): (Vec<GiStatic>, Vec<Layers>) = input
             .statics
             .iter()
             .map(|s| {
                 let (albedo, layer) = resolve(s.albedo, s.texture, s.mesh_id, s.model);
-                let (emissive, emissive_layer) = resolve_emissive(s.emissive, s.emissive_map);
+                let (emissive, emissive_layer) =
+                    resolve_emissive(s.emissive, s.texture, s.emissive_map, s.mesh_id, s.model);
                 (
                     GiStatic {
                         albedo,
@@ -2482,7 +2522,8 @@ impl RealtimeGi {
             .iter()
             .map(|d| {
                 let (albedo, layer) = resolve(d.albedo, d.texture, d.mesh_id, d.model);
-                let (emissive, emissive_layer) = resolve_emissive(d.emissive, d.emissive_map);
+                let (emissive, emissive_layer) =
+                    resolve_emissive(d.emissive, d.texture, d.emissive_map, d.mesh_id, d.model);
                 (
                     GiDynamic {
                         albedo,
@@ -2691,6 +2732,10 @@ impl RealtimeGi {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::Sampler(self.albedo.sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(self.albedo.emission_view()),
                 },
             ],
         });
@@ -3153,6 +3198,18 @@ pub fn build_pipelines_for_testing(
 
 #[cfg(test)]
 mod tests {
+    /// The tracers' `GI_EMISSION_LAYER` is the layer number the update hands
+    /// them for the emission array: written twice, once in WGSL, so a change
+    /// to one would send every lit renderer's emission to the wrong array.
+    #[test]
+    fn the_tracers_emission_layer_is_the_arrays() {
+        let line = format!(
+            "const GI_EMISSION_LAYER: f32 = {}.0;",
+            crate::gi_albedo::GI_EMISSION_LAYER_BASE
+        );
+        assert!(super::INSTANCES_WGSL.contains(&line), "missing: {line}");
+    }
+
     /// Each triangle carries the material's albedo and its own three vertex
     /// colours, corner by corner, for a tracer to mix where a ray lands:
     /// a red, a green and a blue corner stay red, green and blue; the

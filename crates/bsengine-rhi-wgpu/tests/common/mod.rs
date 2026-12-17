@@ -38,6 +38,8 @@ pub struct Draw {
     pub metallic: f32,
     pub roughness: f32,
     pub opacity: f32,
+    /// `MaterialParams::alpha_cutoff`: 0 clips nothing.
+    pub alpha_cutoff: f32,
     pub custom_shader: Option<String>,
     /// Where the object was last frame, for the velocity output; `None`
     /// means it did not move.
@@ -67,6 +69,7 @@ impl Draw {
             metallic: 0.0,
             roughness: 0.5,
             opacity: 1.0,
+            alpha_cutoff: 0.0,
             custom_shader: None,
             previous: None,
             lightmap: None,
@@ -174,6 +177,14 @@ impl Draw {
         self
     }
 
+    /// Clips the pixels whose alpha (texture alpha times opacity) is below
+    /// `cutoff`.
+    #[allow(dead_code)] // pixels_alpha_clip.rs only
+    pub fn clipped(mut self, cutoff: f32) -> Self {
+        self.alpha_cutoff = cutoff;
+        self
+    }
+
     pub fn shader(mut self, path: &str) -> Self {
         self.custom_shader = Some(path.to_string());
         self
@@ -186,6 +197,7 @@ impl Draw {
             emissive: self.emissive,
             base_color: self.base_color,
             opacity: self.opacity,
+            alpha_cutoff: self.alpha_cutoff,
             lightmap: self.lightmap.map(|(texture_id, scale_offset)| {
                 bsengine_rhi_wgpu::LightmapParams {
                     texture_id,

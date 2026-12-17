@@ -60,6 +60,7 @@ pub(crate) fn material_params(
         emissive: *m.emissive,
         base_color: *m.base_color,
         opacity: m.opacity,
+        alpha_cutoff: m.alpha_cutoff,
         lightmap: None,
         // The linear copy, once it is on the GPU: until then the
         // draw shades with its vertex normal.
@@ -1836,6 +1837,26 @@ mod tests {
     use bsengine_core::{Camera, ChildOf, GlobalTransform, Material, PointLight, Transform};
     use bsengine_rhi_wgpu::{GpuMeshRegistry, Vertex, WgpuRHIPlugin};
     use bsengine_window::WindowResized;
+
+    /// The clip threshold reaches the renderer: a `Material` field the
+    /// conversion dropped would draw every cutout whole, with nothing in
+    /// `bsengine-rhi-wgpu`'s pixel tests (which build `MaterialParams`
+    /// directly) to notice.
+    #[test]
+    fn a_materials_cutoff_and_opacity_reach_the_draw() {
+        let m = Material {
+            opacity: 0.75,
+            alpha_cutoff: 0.3,
+            ..Default::default()
+        };
+        let p = super::material_params(Some(&m), None);
+        assert_eq!((p.opacity, p.alpha_cutoff), (0.75, 0.3));
+        assert_eq!(
+            super::material_params(None, None).alpha_cutoff,
+            0.0,
+            "no material clips nothing"
+        );
+    }
     use glam::Vec3;
 
     /// The UI scale is worked out from the real surface's size against the

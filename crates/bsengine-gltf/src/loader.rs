@@ -50,10 +50,12 @@ pub struct MorphTarget {
 pub struct GltfMaterial {
     /// `baseColorFactor`, RGBA.
     pub base_color: [f32; 4],
-    /// Whether `alphaMode` is `BLEND`: only then is the base colour's alpha
-    /// an opacity (`OPAQUE` ignores it; `MASK` is a cutout, not supported,
-    /// and drawn opaque).
+    /// Whether `alphaMode` is `BLEND`: then the base colour's alpha is an
+    /// opacity. `OPAQUE` ignores it; `MASK` clips by it (`mask_cutoff`).
     pub blend: bool,
+    /// `alphaCutoff` when `alphaMode` is `MASK` (0.5 when the file leaves it
+    /// out, as glTF defines), `None` for the other two modes.
+    pub mask_cutoff: Option<f32>,
     /// `metallicFactor`.
     pub metallic: f32,
     /// `roughnessFactor`.
@@ -75,6 +77,7 @@ impl Default for GltfMaterial {
         Self {
             base_color: [1.0; 4],
             blend: false,
+            mask_cutoff: None,
             metallic: 1.0,
             roughness: 1.0,
             emissive: [0.0; 3],
@@ -87,11 +90,13 @@ impl Default for GltfMaterial {
 }
 
 impl GltfMaterial {
-    fn read(material: gltf::Material<'_>) -> Self {
+    pub(crate) fn read(material: gltf::Material<'_>) -> Self {
         let pbr = material.pbr_metallic_roughness();
         Self {
             base_color: pbr.base_color_factor(),
             blend: material.alpha_mode() == gltf::material::AlphaMode::Blend,
+            mask_cutoff: (material.alpha_mode() == gltf::material::AlphaMode::Mask)
+                .then(|| material.alpha_cutoff().unwrap_or(0.5)),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
             emissive: material.emissive_factor(),

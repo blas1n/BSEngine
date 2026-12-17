@@ -26,6 +26,23 @@ pub struct Material {
     /// [`ReflectColor`] is shared with `emissive` and with light colours, where
     /// an alpha channel would mean nothing.
     pub opacity: f32,
+    /// Alpha clipping (a cutout): a pixel whose alpha -- the base colour
+    /// texture's alpha times `opacity` -- is below this is not drawn at all,
+    /// so it leaves no colour and no depth. 0 is off: no alpha is below it.
+    ///
+    /// For leaves, fences and hair cards, whose edge is in the texture and
+    /// which want neither the transparent pass's sorting nor its cost. One
+    /// threshold rather than a mode plus a threshold: Unity's Alpha Clipping
+    /// toggle and Threshold, Unreal's Masked blend mode and Opacity Mask Clip
+    /// Value, Godot's Alpha Scissor and its threshold and glTF's `MASK` with
+    /// `alphaCutoff` all come down to "discard below this", and 0 is a
+    /// threshold nothing falls under. Below `opacity` 1 the draw is still
+    /// blended, with the pixels under the threshold clipped out of it.
+    ///
+    /// The depth prepass clips by the same rule (`fs_depth_clip`); the
+    /// shadow passes and the light probes' and GI's captures do not yet, and
+    /// see the surface whole.
+    pub alpha_cutoff: f32,
     /// The tangent-space normal map, as a path (or the name a loaded model
     /// registered an embedded image under); empty for none. Read in the
     /// frame of the mesh's tangents -- MikkTSpace's, or the model's own --
@@ -79,6 +96,7 @@ impl Default for Material {
             emissive: Vec3::ZERO.into(),
             base_color: Vec3::ONE.into(),
             opacity: 1.0,
+            alpha_cutoff: 0.0,
             normal_map: String::new(),
             normal_scale: 1.0,
             orm_map: String::new(),

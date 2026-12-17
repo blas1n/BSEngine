@@ -18,5 +18,8 @@
 pub mod compile;
 pub mod graph;
 
-pub use compile::{compile, is_lit_shader, Port, ValueType, LIT_DIRECTIVE};
+pub use compile::{
+    compile, is_lit_shader, is_transparent_lit_shader, Port, ValueType, LIT_DIRECTIVE,
+    LIT_TRANSPARENT_DIRECTIVE,
+};
 pub use graph::{Edge, GraphError, GraphNode, NodeKind, ShaderGraph};

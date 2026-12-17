@@ -396,8 +396,18 @@ fn material_from_gltf(
         texture_id,
         base_color: glam::Vec3::new(m.base_color[0], m.base_color[1], m.base_color[2]).into(),
         // Only a `BLEND` material's alpha is an opacity; `OPAQUE` says to
-        // ignore it, and `MASK` (a cutout) is drawn opaque.
+        // ignore it, and `MASK` clips by it (below).
         opacity: if m.blend { m.base_color[3] } else { 1.0 },
+        // `MASK`: glTF clips where `baseColorFactor.a * texture.a` is below
+        // `alphaCutoff`. The opacity stays 1 -- below that the draw would
+        // be blended, which `MASK` is not -- so the factor's alpha moves to
+        // the threshold instead: `t * a < c` is `t < c / a`. An alpha of 0
+        // clips everything, which any threshold above 1 does.
+        alpha_cutoff: match m.mask_cutoff {
+            Some(cutoff) if m.base_color[3] > 0.0 => cutoff / m.base_color[3],
+            Some(_) => 2.0,
+            None => 0.0,
+        },
         metallic: m.metallic,
         roughness: m.roughness,
         emissive: glam::Vec3::from(m.emissive).into(),
@@ -2033,6 +2043,64 @@ mod tests {
         );
         assert_eq!(blended.opacity, 0.4, "BLEND takes alpha as opacity");
         assert_eq!(blended.occlusion_strength, 0.6);
+        assert_eq!(mat.alpha_cutoff, 0.0, "OPAQUE clips nothing");
+        assert_eq!(blended.alpha_cutoff, 0.0, "BLEND clips nothing");
+    }
+
+    /// `MASK` is a cutout of an opaque draw: the opacity stays 1 (below it
+    /// the draw would be blended), and the factor's alpha moves into the
+    /// threshold, since the shader compares the texture's alpha times the
+    /// opacity.
+    #[test]
+    fn a_mask_material_clips_by_its_cutoff_over_its_alpha() {
+        let m = crate::loader::GltfMaterial {
+            base_color: [1.0, 1.0, 1.0, 0.8],
+            mask_cutoff: Some(0.4),
+            ..Default::default()
+        };
+        let mat = material_from_gltf(&m, None, "m.glb");
+        assert_eq!(mat.opacity, 1.0, "MASK is not blended");
+        assert!(
+            (mat.alpha_cutoff - 0.5).abs() < 1e-6,
+            "texel alpha t is kept where t * 0.8 >= 0.4, i.e. t >= 0.5: {}",
+            mat.alpha_cutoff
+        );
+        let invisible = material_from_gltf(
+            &crate::loader::GltfMaterial {
+                base_color: [1.0, 1.0, 1.0, 0.0],
+                ..m
+            },
+            None,
+            "m.glb",
+        );
+        assert!(
+            invisible.alpha_cutoff > 1.0,
+            "a MASK alpha of 0 clips every texel"
+        );
+    }
+
+    /// The loader reads `alphaMode` and `alphaCutoff` out of the file, the
+    /// cutoff's default of 0.5 included.
+    #[test]
+    fn the_loader_reads_a_mask_and_its_cutoff() {
+        let gltf =
+            |material: &str| format!(r#"{{"asset":{{"version":"2.0"}},"materials":[{material}]}}"#);
+        let read = |json: String| {
+            let doc = gltf::Gltf::from_slice(json.as_bytes()).expect("valid glTF");
+            let m = doc.materials().next().expect("one material");
+            crate::loader::GltfMaterial::read(m)
+        };
+        assert_eq!(
+            read(gltf(r#"{"alphaMode":"MASK","alphaCutoff":0.25}"#)).mask_cutoff,
+            Some(0.25)
+        );
+        assert_eq!(
+            read(gltf(r#"{"alphaMode":"MASK"}"#)).mask_cutoff,
+            Some(0.5),
+            "glTF's default cutoff"
+        );
+        assert_eq!(read(gltf(r#"{"alphaMode":"BLEND"}"#)).mask_cutoff, None);
+        assert_eq!(read(gltf("{}")).mask_cutoff, None);
     }
 
     /// Through the real plugin: a glTF whose metallic-roughness and

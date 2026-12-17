@@ -118,6 +118,11 @@ macro_rules! mesh_entry_points_wgsl {
 @fragment
 fn fs_ssr_normal(in: VertOut) -> SsrSurfaceOut {
     let s = surface(in);
+    // As `fs_main` clips: a clipped pixel's normal here would be the trace's
+    // idea of a surface the frame does not have, over the one it does.
+    if (s.alpha < model_data.alpha_cutoff) {
+        discard;
+    }
     var out: SsrSurfaceOut;
     out.normal_roughness = vec4<f32>(normalize(s.normal), max(s.roughness, 0.04));
     out.velocity = fragment_velocity(in);
@@ -126,7 +131,14 @@ fn fs_ssr_normal(in: VertOut) -> SsrSurfaceOut {
 
 @fragment
 fn fs_main(in: VertOut) -> SceneOut {
-    return shade(in, surface(in));
+    let s = surface(in);
+    // Alpha clipping (`Material::alpha_cutoff`). After `surface` samples its
+    // textures, so their derivatives are taken in uniform control flow; a
+    // cutoff of 0 clips nothing, since no alpha is below it.
+    if (s.alpha < model_data.alpha_cutoff) {
+        discard;
+    }
+    return shade(in, s);
 }
 "#
     };
@@ -284,7 +296,8 @@ struct ModelUniform {
     model: mat4x4<f32>,
     metallic: f32,
     roughness: f32,
-    _pad0: f32,
+    // Below this alpha a pixel is clipped (`Material::alpha_cutoff`); 0 is off.
+    alpha_cutoff: f32,
     _pad1: f32,
     emissive: vec3<f32>,
     _pad2: f32,
@@ -1139,7 +1152,8 @@ fn surface_normal(in: VertOut) -> vec3<f32> {
 // following the material the entity was given.
 fn material_surface(in: VertOut) -> Surface {
     var s: Surface;
-    s.albedo = textureSample(t_diffuse, s_diffuse, in.uv).rgb * in.col * model_data.base_color;
+    let base = textureSample(t_diffuse, s_diffuse, in.uv);
+    s.albedo = base.rgb * in.col * model_data.base_color;
     s.normal = surface_normal(in);
     // The ORM map scales the factors, as glTF defines it: roughness by G,
     // metallic by B. Sampled whatever the material names -- the default is
@@ -1149,10 +1163,27 @@ fn material_surface(in: VertOut) -> Surface {
     s.roughness = model_data.roughness * orm.g;
     s.occlusion = mix(1.0, orm.r, model_data.occlusion_strength);
     s.emissive = model_data.emissive * textureSample(t_emissive, s_emissive, in.uv).rgb;
-    // The value the pass always blended with, so a `surface` that leaves
-    // `alpha` alone is as see-through as its material says.
-    s.alpha = model_data.opacity;
+    // The material's opacity times the albedo texture's alpha, as glTF
+    // defines a base colour's alpha and Unity, Unreal and Godot all read
+    // it: what the transparent pass blends with and what the clip
+    // (`alpha_cutoff`) compares. `fs_depth_clip` computes the same product
+    // for the depth prepass, which has no `surface` to ask.
+    s.alpha = base.a * model_data.opacity;
     return s;
+}
+
+// The depth prepass for a draw with an `alpha_cutoff`: the alpha
+// `material_surface` gives `fs_main` to clip by, and the same comparison, so
+// the depth the decals and the reflections read has the holes the frame
+// has. Without it a clipped pixel would keep the cut-away surface's depth:
+// a decal behind a hole would land on the air in it, and the reflection
+// trace would take that air for a surface.
+@fragment
+fn fs_depth_clip(in: VertOut) {
+    let alpha = textureSample(t_diffuse, s_diffuse, in.uv).a * model_data.opacity;
+    if (alpha < model_data.alpha_cutoff) {
+        discard;
+    }
 }
 "#,
             normal_map_wgsl!()
@@ -1583,7 +1614,8 @@ struct ModelUniform {
     model: mat4x4<f32>,
     metallic: f32,
     roughness: f32,
-    _pad0: f32,
+    // Below this alpha a pixel is clipped (`Material::alpha_cutoff`); 0 is off.
+    alpha_cutoff: f32,
     _pad1: f32,
     emissive: vec3<f32>,
     _pad2: f32,
@@ -2628,6 +2660,9 @@ pub struct MaterialParams {
     /// 1.0 = opaque. Below that the draw leaves the opaque pass for the sorted
     /// transparent one.
     pub opacity: f32,
+    /// Below this alpha (the albedo texture's alpha times `opacity`) a pixel
+    /// is clipped: no colour, no depth. 0 is off. `Material::alpha_cutoff`.
+    pub alpha_cutoff: f32,
     /// The baked lightmap this draw is lit from, if any. It replaces the
     /// diffuse ambient/IBL/probe term; a texture that is not on the GPU yet
     /// is no lightmap, so the draw shades as it would without one.
@@ -2658,6 +2693,7 @@ impl Default for MaterialParams {
             emissive: Vec3::ZERO,
             base_color: Vec3::ONE,
             opacity: 1.0,
+            alpha_cutoff: 0.0,
             lightmap: None,
             normal_texture: None,
             normal_scale: 1.0,
@@ -2701,7 +2737,9 @@ struct ModelUniformData {
     model: [[f32; 4]; 4],
     metallic: f32,
     roughness: f32,
-    _pad0: f32,
+    /// `MaterialParams::alpha_cutoff`. Was `_pad0`: the slot was free, so
+    /// the clip threshold costs the uniform nothing.
+    alpha_cutoff: f32,
     _pad1: f32,
     emissive: [f32; 3],
     _pad2: f32,
@@ -4221,7 +4259,7 @@ impl crate::gi_albedo::LitSurfaces for LitGiAlbedo<'_> {
             prev_model: model.to_cols_array_2d(),
             metallic: m.metallic,
             roughness: m.roughness,
-            _pad0: 0.0,
+            alpha_cutoff: m.alpha_cutoff,
             _pad1: 0.0,
             emissive: m.emissive.to_array(),
             _pad2: 0.0,
@@ -4464,6 +4502,9 @@ pub struct WgpuSurface {
     /// a separate vertex shader could drift from it and the decals would then
     /// project onto geometry that is not quite where it gets drawn.
     depth_prepass_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// [`Self::depth_prepass_pipeline`] for a draw with an `alpha_cutoff`:
+    /// the same depth, with the clipped pixels left out (`fs_depth_clip`).
+    depth_clip_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     /// The reflections' prepass: on the depth prepass's depth (`LessEqual`,
     /// not written), the opaque meshes' normals and roughness into
     /// `post_process.ssr_normal_view`. The same `vs_main`, so the same depth.
@@ -7119,40 +7160,40 @@ impl WgpuSurface {
             bind_group_layouts: &[Some(&camera_bgl), Some(&model_bgl)],
             immediate_size: 0,
         });
-        let depth_prepass_pipeline =
-            device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("depth prepass pipeline"),
-                layout: Some(&depth_prepass_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[
-                        Some(vertex_buffer_layout.clone()),
-                        Some(previous_position_layout.clone()),
-                    ],
-                    compilation_options: Default::default(),
-                },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: Some(wgpu::Face::Back),
-                    front_face: wgpu::FrontFace::Ccw,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    // No bias, unlike the shadow pipeline: a bias here would move
-                    // the depth the decals project onto away from the depth the
-                    // opaque pass draws at.
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
+        let depth_prepass_desc = wgpu::RenderPipelineDescriptor {
+            label: Some("depth prepass pipeline"),
+            layout: Some(&depth_prepass_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[
+                    Some(vertex_buffer_layout.clone()),
+                    Some(previous_position_layout.clone()),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                // No bias, unlike the shadow pipeline: a bias here would move
+                // the depth the decals project onto away from the depth the
+                // opaque pass draws at.
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        };
+        let depth_prepass_pipeline = device.cached_render_pipeline(&depth_prepass_desc);
 
         // The reflections' prepass. Groups 0, 1 and 3 as the mesh pipeline
         // has them -- `fs_ssr_normal` reads the model's factors and the
@@ -7178,6 +7219,25 @@ impl WgpuSurface {
             &shader,
             &ssr_normal_layout,
         ));
+        // The depth prepass for a draw with an `alpha_cutoff`: the same
+        // vertex stage and depth state, plus `fs_depth_clip`, which reads the
+        // albedo texture (group 3) and so needs the reflections' prepass
+        // layout rather than the two-group one. A second pipeline rather
+        // than a fragment stage on the first: an opaque draw keeps the
+        // depth-only path, whose depth the GPU can test before any shading
+        // -- why Unreal draws its Masked materials apart from its opaque
+        // ones in its own prepass.
+        let depth_clip_pipeline = device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("depth clip prepass pipeline"),
+            layout: Some(&ssr_normal_layout),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_depth_clip"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            ..depth_prepass_desc.clone()
+        });
         let empty_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("empty bg"),
             layout: &empty_bgl,
@@ -7350,6 +7410,7 @@ impl WgpuSurface {
             depth_view,
             decals,
             depth_prepass_pipeline,
+            depth_clip_pipeline,
             ssr_normal_pipeline,
             ssr_normal_layout,
             empty_bind_group,
@@ -9642,7 +9703,7 @@ impl WgpuSurface {
                 prev_model: prev_model.to_cols_array_2d(),
                 metallic: mat.metallic,
                 roughness: mat.roughness,
-                _pad0: 0.0,
+                alpha_cutoff: mat.alpha_cutoff,
                 _pad1: 0.0,
                 emissive: mat.emissive.to_array(),
                 _pad2: 0.0,
@@ -9821,7 +9882,8 @@ impl WgpuSurface {
                 prev_model: terrain_draw_calls[i].model.to_cols_array_2d(),
                 metallic: 0.0,
                 roughness: 0.9,
-                _pad0: 0.0,
+                // The terrain's layers have no cutout.
+                alpha_cutoff: 0.0,
                 _pad1: 0.0,
                 emissive: [0.0; 3],
                 _pad2: 0.0,
@@ -10784,15 +10846,28 @@ impl WgpuSurface {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.depth_prepass_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                // Group 2 only for the clip pipeline, whose layout has it
+                // (empty); the depth-only one ignores a group past its own.
+                pass.set_bind_group(2, &self.empty_bind_group, &[]);
                 // The same `opaque` list and the same model-buffer slots the
                 // main pass uses below.
                 for &i in &opaque {
-                    let (mesh_id, _, _, _, _) = &draw_calls[i];
+                    let (mesh_id, _, tex_id, mat, _) = &draw_calls[i];
                     let Some(mesh) = registry.get(*mesh_id) else {
                         continue;
                     };
+                    // Every pixel is kept at a cutoff of 0, so only a draw
+                    // with one pays for the fragment stage.
+                    if mat.alpha_cutoff > 0.0 {
+                        pass.set_pipeline(&self.depth_clip_pipeline);
+                        let tex_bg = self
+                            .material_textures
+                            .group(material_texture_ids(*tex_id, mat), tex_registry);
+                        pass.set_bind_group(3, tex_bg, &[]);
+                    } else {
+                        pass.set_pipeline(&self.depth_prepass_pipeline);
+                    }
                     let offset = (i as u64 * MODEL_STRIDE) as u32;
                     pass.set_bind_group(1, &self.model_bind_group, &[offset]);
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -10805,6 +10880,7 @@ impl WgpuSurface {
                 // concerned, and leaving it out would mean a decal on the
                 // ground of a terrain level projects onto the far plane and
                 // vanishes -- which is most of what decals are for.
+                pass.set_pipeline(&self.depth_prepass_pipeline);
                 for &(i, slot) in &terrain_plan {
                     let Some(mesh) = registry.get(terrain_draw_calls[i].mesh_id) else {
                         continue;
@@ -14418,7 +14494,7 @@ mod tests {
                     prev_model: model.to_cols_array_2d(),
                     metallic: mat.metallic,
                     roughness: mat.roughness,
-                    _pad0: 0.0,
+                    alpha_cutoff: mat.alpha_cutoff,
                     _pad1: 0.0,
                     emissive: mat.emissive.to_array(),
                     _pad2: 0.0,

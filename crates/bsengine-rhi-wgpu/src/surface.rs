@@ -1171,6 +1171,20 @@ fn material_surface(in: VertOut) -> Surface {
     s.alpha = base.a * model_data.opacity;
     return s;
 }
+
+// The depth prepass for a draw with an `alpha_cutoff`: the alpha
+// `material_surface` gives `fs_main` to clip by, and the same comparison, so
+// the depth the decals and the reflections read has the holes the frame
+// has. Without it a clipped pixel would keep the cut-away surface's depth:
+// a decal behind a hole would land on the air in it, and the reflection
+// trace would take that air for a surface.
+@fragment
+fn fs_depth_clip(in: VertOut) {
+    let alpha = textureSample(t_diffuse, s_diffuse, in.uv).a * model_data.opacity;
+    if (alpha < model_data.alpha_cutoff) {
+        discard;
+    }
+}
 "#,
             normal_map_wgsl!()
         )
@@ -1192,20 +1206,6 @@ fn surface(in: VertOut) -> Surface {
 }
 // Drawn in the transparent pass only by its opacity (`shade`).
 const SURFACE_BLENDS: bool = false;
-
-// The depth prepass for a draw with an `alpha_cutoff`: the alpha
-// `material_surface` gives `fs_main` to clip by, and the same comparison, so
-// the depth the decals and the reflections read has the holes the frame
-// has. Without it a clipped pixel would keep the cut-away surface's depth:
-// a decal behind a hole would land on the air in it, and the reflection
-// trace would take that air for a surface.
-@fragment
-fn fs_depth_clip(in: VertOut) {
-    let alpha = textureSample(t_diffuse, s_diffuse, in.uv).a * model_data.opacity;
-    if (alpha < model_data.alpha_cutoff) {
-        discard;
-    }
-}
 "#
 );
 

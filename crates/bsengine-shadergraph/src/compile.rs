@@ -316,7 +316,8 @@ struct ModelUniform {
     model: mat4x4<f32>,
     metallic: f32,
     roughness: f32,
-    _pad0: f32,
+    // Below this alpha a pixel is clipped (`Material::alpha_cutoff`); 0 is off.
+    alpha_cutoff: f32,
     _pad1: f32,
     emissive: vec3<f32>,
     _pad2: f32,

@@ -1017,3 +1017,159 @@ fn an_unlit_output_still_ignores_the_light() {
     let (bright, dark) = pictures(&mut h, &lit);
     assert!(bright.differs_from(&dark), "LitOutput must not");
 }
+
+/// A see-through pane in front of the post, over a mirror floor with
+/// screen-space reflections on: what is behind it is not one colour, and the
+/// reflections trace the floor *behind* the pane -- which is not the pane's
+/// to reflect (`shade`, `SURFACE_BLENDS`).
+fn pane_scene(stage: &Stage, pane: Draw) -> Scene {
+    let mut s = stage.scene(Draw::new(stage.quad, Vec3::ZERO).roughness(0.02));
+    s.ssr = Some(ScreenSpaceReflections::default());
+    s.draws.push(
+        pane.scaled(Vec3::new(3.0, 3.0, 0.2), Vec3::new(0.0, 1.0, 2.0))
+            .colour(Vec3::new(0.9, 0.9, 0.2))
+            .roughness(0.05),
+    );
+    s
+}
+
+fn pane(stage: &Stage) -> Draw {
+    Draw::new(stage.cube, Vec3::new(0.0, 1.0, 2.0))
+}
+
+/// A lit shader's `surface` whose alpha is `alpha` (a WGSL expression),
+/// under the first line `directive`.
+fn alpha_shader(directive: &str, alpha: &str) -> String {
+    format!(
+        "{directive}
+fn surface(in: VertOut) -> Surface {{
+    var s = material_surface(in);
+    s.alpha = {alpha};
+    return s;
+}}
+"
+    )
+}
+
+/// The hard side is the material's opacity of 1: the draw is see-through
+/// only because the shader says so. And it is the shader's directive that
+/// says so -- the same `surface` under the plain one is drawn opaque, and an
+/// edit between the two moves the draw between the passes.
+#[test]
+fn a_transparent_lit_shader_blends_by_its_own_alpha() {
+    let mut h = Harness::new();
+    let stage = Stage::new(&mut h);
+    let standard_half = settled(&mut h, &pane_scene(&stage, pane(&stage).opacity(0.5)), 2);
+    let opaque = settled(&mut h, &pane_scene(&stage, pane(&stage)), 2);
+    assert!(
+        standard_half.differs_from(&opaque),
+        "premise: what is behind the pane shows through it"
+    );
+
+    let mut h = Harness::new();
+    let stage = Stage::new(&mut h);
+    let key = "own_alpha";
+    let scene = pane_scene(&stage, pane(&stage).shader(key));
+    h.compile_shader(key, &alpha_shader("// bsengine: lit", "0.5"))
+        .expect("the plain lit shader must compile");
+    let plain = settled(&mut h, &scene, 2);
+    assert_eq!(
+        plain.max_channel_diff(&opaque),
+        0,
+        "without the directive, an opacity of 1 keeps the draw opaque"
+    );
+
+    h.compile_shader(key, &alpha_shader("// bsengine: lit transparent", "0.5"))
+        .expect("the transparent lit shader must compile");
+    let transparent = settled(&mut h, &scene, 2);
+    assert_eq!(
+        transparent.max_channel_diff(&standard_half),
+        0,
+        "an alpha of 0.5 must blend as an opacity of 0.5 does, but {} pixels differ",
+        transparent.differing_pixels(&standard_half)
+    );
+
+    h.compile_shader(key, &alpha_shader("// bsengine: lit", "0.5"))
+        .expect("the plain lit shader must compile again");
+    assert_eq!(
+        settled(&mut h, &scene, 2).max_channel_diff(&opaque),
+        0,
+        "edited back to the plain directive, the draw is opaque again"
+    );
+}
+
+/// Per pixel, not per draw: the pane's left half (world x < 0) at alpha 0
+/// is what is behind it, its right half at alpha 1 is the pane.
+#[test]
+fn each_pixel_of_a_transparent_lit_shader_has_its_own_alpha() {
+    let render = |alpha: Option<&str>, opacity: f32| {
+        let mut h = Harness::new();
+        let stage = Stage::new(&mut h);
+        let mut draw = pane(&stage).opacity(opacity);
+        if let Some(alpha) = alpha {
+            h.compile_shader(
+                "per_pixel",
+                &alpha_shader("// bsengine: lit transparent", alpha),
+            )
+            .expect("the transparent lit shader must compile");
+            draw = draw.shader("per_pixel");
+        }
+        settled(&mut h, &pane_scene(&stage, draw), 2)
+    };
+    // Both in the transparent pass, as the halves are.
+    let behind = render(None, 0.0);
+    let whole = render(Some("1.0"), 1.0);
+    let halves = render(Some("select(0.0, 1.0, in.world_pos.x > 0.0)"), 1.0);
+
+    let (mut as_behind, mut as_whole, mut neither) = (0, 0, 0);
+    for y in 0..halves.height {
+        for x in 0..halves.width {
+            let (b, w, p) = (behind.at(x, y), whole.at(x, y), halves.at(x, y));
+            if b[..3] == w[..3] {
+                continue; // not the pane
+            }
+            if p[..3] == b[..3] {
+                as_behind += 1;
+            } else if p[..3] == w[..3] {
+                as_whole += 1;
+            } else {
+                neither += 1;
+            }
+        }
+    }
+    let pane = as_behind + as_whole + neither;
+    assert!(pane > 1000, "premise: the pane covers {pane} pixels");
+    // The seam's pixels interpolate across it.
+    assert!(
+        neither * 20 < pane,
+        "{neither} of {pane} pane pixels are neither what is behind nor the pane"
+    );
+    for (what, n) in [("see-through", as_behind), ("solid", as_whole)] {
+        assert!(n * 4 > pane, "only {n} of {pane} pane pixels are {what}");
+    }
+}
+
+/// The graph's way to it: connecting `alpha` is all it takes.
+#[test]
+fn a_graphs_alpha_port_makes_it_transparent() {
+    let mut h = Harness::new();
+    let stage = Stage::new(&mut h);
+    let standard_half = settled(&mut h, &pane_scene(&stage, pane(&stage).opacity(0.5)), 2);
+    let opaque = settled(&mut h, &pane_scene(&stage, pane(&stage)), 2);
+    assert!(standard_half.differs_from(&opaque), "premise");
+
+    let mut h = Harness::new();
+    let stage = Stage::new(&mut h);
+    let key = compile(
+        &mut h,
+        &lit_graph(&[("alpha", NodeKind::Constant(0.5))]),
+        "graph_alpha",
+    );
+    let graph = settled(&mut h, &pane_scene(&stage, pane(&stage).shader(&key)), 2);
+    assert_eq!(
+        graph.max_channel_diff(&standard_half),
+        0,
+        "{} pixels differ",
+        graph.differing_pixels(&standard_half)
+    );
+}

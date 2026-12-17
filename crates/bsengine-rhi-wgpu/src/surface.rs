@@ -747,6 +747,12 @@ struct Surface {
     // How much of the indirect light gets here: 1 for all of it.
     occlusion: f32,
     emissive: vec3<f32>,
+    // How opaque this pixel is, 0 to 1: the alpha the transparent pass
+    // blends with (Unity's Shader Graph `Alpha`, Unreal's `Opacity`, Godot's
+    // `ALPHA`). Only a draw in that pass shows it -- the material's opacity
+    // below 1, or a lit shader opening with `// bsengine: lit transparent`
+    // (`SURFACE_BLENDS`); the opaque pass writes it without blending.
+    alpha: f32,
 };
 
 // How far this fragment moved on screen since last frame. Behind last frame's
@@ -1020,8 +1026,11 @@ fn shade(in: VertOut, s: Surface) -> SceneOut {
     // keeps theirs. Through the same `F * brdf` the probes go through, so a
     // gold mirror reflects gold. Only an opaque draw's: the trace is of the
     // opaque surface at this pixel, and a transparent one in front of it is
-    // not that surface (`opacity < 1` is how `render_frame` splits them).
-    if (model_data.opacity >= 1.0) {
+    // not that surface (`opacity < 1` is how `render_frame` splits them, and
+    // a transparent lit shader, whose draws all go there: `SURFACE_BLENDS`).
+    // A pixel's own alpha cannot decide it: a pixel of 1 drawn in the
+    // transparent pass is still over the opaque surface the trace found.
+    if (model_data.opacity >= 1.0 && !SURFACE_BLENDS) {
         let ssr = textureLoad(ssr_tex, vec2<i32>(in.clip_pos.xy), 0);
         if (ssr.a > 0.0) {
             let ssr_brdf = textureSampleLevel(
@@ -1073,7 +1082,7 @@ fn shade(in: VertOut, s: Surface) -> SceneOut {
     let ambient_term = (diffuse_term + specular_ibl) * occlusion;
     let color = ambient_term + lo + emitted;
     var out: SceneOut;
-    out.colour = vec4<f32>(color, model_data.opacity);
+    out.colour = vec4<f32>(color, s.alpha);
     out.normal_roughness = vec4<f32>(n, roughness);
     let gi_reflectance = diffuse_factor * occlusion;
     out.gi_indirect = vec4<f32>(diffuse_term * occlusion, gi_reflectance.r);
@@ -1140,6 +1149,9 @@ fn material_surface(in: VertOut) -> Surface {
     s.roughness = model_data.roughness * orm.g;
     s.occlusion = mix(1.0, orm.r, model_data.occlusion_strength);
     s.emissive = model_data.emissive * textureSample(t_emissive, s_emissive, in.uv).rgb;
+    // The value the pass always blended with, so a `surface` that leaves
+    // `alpha` alone is as see-through as its material says.
+    s.alpha = model_data.opacity;
     return s;
 }
 "#,
@@ -1161,6 +1173,8 @@ pub(crate) const MESH_WGSL: &str = concat!(
 fn surface(in: VertOut) -> Surface {
     return material_surface(in);
 }
+// Drawn in the transparent pass only by its opacity (`shade`).
+const SURFACE_BLENDS: bool = false;
 "#
 );
 
@@ -1283,6 +1297,7 @@ fn surface(in: VertOut) -> Surface {
     s.metallic = orm.b;
     s.roughness = orm.g;
     s.emissive = model_data.emissive;
+    s.alpha = model_data.opacity;
     return s;
 }
 "#
@@ -1302,8 +1317,27 @@ const MESH_LIT_WGSL: &str = concat!(
 const TERRAIN_WGSL: &str = concat!(
     mesh_shading_wgsl!(),
     mesh_entry_points_wgsl!(),
-    terrain_surface_wgsl!()
+    terrain_surface_wgsl!(),
+    "\nconst SURFACE_BLENDS: bool = false;\n"
 );
+
+/// A lit custom shader's whole source: the author's half (`wgsl`, whose first
+/// line is the directive), whether it blends, and the standard lighting after
+/// it -- after, so a mistake in the author's half is reported at the line the
+/// author sees in their file. `SURFACE_BLENDS` is a constant of the module
+/// rather than something `shade` could learn per draw because it is what the
+/// directive says of the whole shader; `render_frame` puts every draw of a
+/// blending one in the transparent pass by the same flag
+/// (`LitCustomPipelines::blends`).
+fn lit_shader_source(wgsl: &str, cube_arrays: bool) -> String {
+    let blends = bsengine_shadergraph::is_transparent_lit_shader(wgsl);
+    // The same layout as the standard mesh shader: both bind the one
+    // light group, whose binding 13 follows `cube_arrays`.
+    format!(
+        "{wgsl}\nconst SURFACE_BLENDS: bool = {blends};\n{}",
+        with_reflection_layout(MESH_LIT_WGSL, cube_arrays)
+    )
+}
 
 /// The instanced shadow shaders' view of the model buffer.
 ///
@@ -1631,6 +1665,8 @@ struct Surface {
     roughness: f32,
     occlusion: f32,
     emissive: vec3<f32>,
+    // Unread here: a probe captures a surface whole, as the GI does.
+    alpha: f32,
 };
 
 struct VertIn {
@@ -4099,6 +4135,13 @@ struct LitCustomPipelines {
     /// again, as a texture's is when its registry generation changes -- a
     /// hot reload of the shader must not leave GI bouncing the old colour.
     generation: u64,
+    /// Whether every draw with it is a transparent one, whatever its
+    /// material's opacity: the source opened with
+    /// `bsengine_shadergraph::LIT_TRANSPARENT_DIRECTIVE`. Kept with the
+    /// pipelines rather than read from the path's source each frame, so a
+    /// hot reload moves the draws to the other pass on the frame its new
+    /// pipelines arrive, not before (while the old ones still draw).
+    blends: bool,
 }
 
 /// What draws a lit custom shader's layer of `gi_albedo`
@@ -4278,6 +4321,8 @@ struct CustomShaderJob {
     /// standard lighting after it.
     wgsl: String,
     lit: bool,
+    /// A lit shader opening with `LIT_TRANSPARENT_DIRECTIVE`.
+    blends: bool,
     /// For a lit shader whose `surface` also compiles under a probe
     /// capture's shading: that source, and the capture's layout.
     capture: Option<(String, std::sync::Arc<wgpu::PipelineLayout>)>,
@@ -4358,6 +4403,7 @@ impl CustomShaderJob {
                 gi_albedo,
                 // Stamped when stored (`store_custom_pipeline`).
                 generation: 0,
+                blends: self.blends,
             }
         });
         CustomShaderPipelines {
@@ -10657,8 +10703,16 @@ impl WgpuSurface {
         // someone else's transform, colour and opacity.
         let mut opaque: Vec<usize> = Vec::new();
         let mut transparent: Vec<usize> = Vec::new();
-        for (i, (_, _, _, params, _)) in draw_calls.iter().enumerate().take(MAX_OBJECTS) {
-            if params.opacity < 1.0 {
+        for (i, (_, _, _, params, custom_path)) in draw_calls.iter().enumerate().take(MAX_OBJECTS) {
+            // A transparent lit shader's draws blend whatever the material's
+            // opacity: its `surface` says how see-through each pixel is.
+            // Until its pipelines arrive the draw is the standard material,
+            // and goes where its opacity sends it.
+            let blends = custom_path
+                .as_deref()
+                .and_then(|p| self.lit_custom_pipelines.get(p))
+                .is_some_and(|lit| lit.blends);
+            if params.opacity < 1.0 || blends {
                 transparent.push(i);
             } else {
                 opaque.push(i);
@@ -12718,13 +12772,9 @@ impl WgpuSurface {
                     }
                 },
             );
+        let blends = bsengine_shadergraph::is_transparent_lit_shader(wgsl);
         let wgsl = if lit {
-            // The same layout as the standard mesh shader: both bind the one
-            // light group, whose binding 13 follows `cube_arrays`.
-            format!(
-                "{wgsl}\n{}",
-                with_reflection_layout(MESH_LIT_WGSL, self.caps.cube_arrays)
-            )
+            lit_shader_source(wgsl, self.caps.cube_arrays)
         } else {
             wgsl.to_string()
         };
@@ -12741,6 +12791,7 @@ impl WgpuSurface {
             msaa_supported: self.msaa_supported,
             wgsl,
             lit,
+            blends,
             capture,
         };
         let verdict = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -13319,7 +13370,7 @@ mod tests {
             ],
         };
         let generated = bsengine_shadergraph::compile(&graph).expect("the graph must compile");
-        let whole = format!("{generated}\n{MESH_LIT_WGSL}");
+        let whole = lit_shader_source(&generated, true);
         WgpuSurface::validate_wgsl("every_node", &whole)
             .unwrap_or_else(|e| panic!("a lit graph must validate: {e}\n{generated}"));
     }

@@ -335,17 +335,18 @@ fn only(light: Light) -> Light {
     }
 }
 
-/// The shadow of a clipped pane has the pane's holes. References: the
-/// floor with no pane (`open`) and the pane whole (`whole`); every pixel
-/// where they differ is the pane's or its shadow's, and the clipped pane's
-/// must be one or the other exactly -- its hole and the hole's shadow as
-/// `open`, its kept half and that half's shadow as `whole`.
+/// The shadow of a clipped pane has the pane's holes: the clipped pane
+/// renders as a solid pane the size of its kept half (`half`, x = 0 .. 1:
+/// the top face's u runs along x, and alpha reaches the cutoff at u = 0.5)
+/// -- the pane itself and every shadow of it, pixel for pixel but for the
+/// seam.
 ///
-/// The hard side: through the hole a pane whose shadow did not clip leaves
-/// its shadow on the floor, which is neither the lit floor of `open` nor
-/// the pane `whole` shows there; and the hole's shadow beyond the pane's
-/// outline is `whole`'s, not `open`'s. Premise: `whole` does shade the
-/// floor, past the pane, where `open` is lit.
+/// The hard side is the hole's shadow. A shadow that did not clip covers
+/// the floor `half` leaves lit: under the hole, where the camera sees it
+/// through the hole, and past the pane's outline, where it sees it beside
+/// the pane. Premises: the whole pane shades lit floor (`open` against
+/// `whole`), and the hole's half of that shade is some of what `half`
+/// leaves out -- `whole` and `half` differ by much more than any seam.
 ///
 /// Run with instancing (each shadow pass's batches, the clipped casters
 /// left out of them) and without it (`RenderCaps::instancing` off, as on an
@@ -391,6 +392,20 @@ fn assert_shadow_clips_in(what: &str, light: Light, harness: impl Fn() -> Harnes
             only(light.clone()),
         )
     });
+    let half = render_in(harness(), |h, cube| {
+        let t = half_alpha_texture(h, 255);
+        let mut s = overhead(
+            cube,
+            Draw::new(cube, Vec3::ZERO).textured(t).clipped(0.5),
+            only(light.clone()),
+        );
+        s.draws[1].transform = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.0, 0.1, 2.0),
+            Quat::IDENTITY,
+            Vec3::new(0.5, 2.0, 0.0),
+        );
+        s
+    });
     let shaded = (0..open.height)
         .flat_map(|y| (0..open.width).map(move |x| (x, y)))
         .filter(|&(x, y)| open.at(x, y)[0] > 40 && whole.at(x, y)[0] < 5)
@@ -399,7 +414,17 @@ fn assert_shadow_clips_in(what: &str, light: Light, harness: impl Fn() -> Harnes
         shaded > 300,
         "premise of {what}: the whole pane shades only {shaded} pixels of lit floor"
     );
-    assert_halves(what, &split(&clipped, &open, &whole));
+    let hole = whole.differing_pixels(&half);
+    let wrong = clipped.differing_pixels(&half);
+    assert!(
+        hole > 1000,
+        "premise of {what}: the hole and its shadow are only {hole} pixels"
+    );
+    assert!(
+        wrong * 25 < hole,
+        "{what}: {wrong} pixels differ from the solid kept half, of the {hole} \
+         the hole and its shadow cover"
+    );
 }
 
 /// A spot light, pointing down from above the pane.

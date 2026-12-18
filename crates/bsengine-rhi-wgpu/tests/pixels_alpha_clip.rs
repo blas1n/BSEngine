@@ -4,17 +4,24 @@
 //!
 //! Every test here compares against two references rather than against a
 //! threshold: what is behind the pane (the pane at opacity 0, which still
-//! casts its shadow -- the shadow passes do not clip yet, so a reference
-//! without the pane would differ by the shadow and measure nothing) and the
-//! whole pane. A clipped pixel must be the first exactly, a kept one the
-//! second exactly.
+//! casts its whole shadow) and the whole pane. A clipped pixel must be the
+//! first exactly, a kept one the second exactly.
+//!
+//! The shadows clip too, so the clipped pane's shadow has holes the
+//! reference's has not. The sun here shines from behind the pane, towards
+//! the camera, so every shadow falls in front of it -- where the pane hides
+//! nothing and the two references agree, and the comparison leaves it out.
+//! Seen through a hole, the floor is lit in all three. The shadows' own
+//! clipping is measured on its own, from overhead, at the end of the file.
 
 mod common;
 
 use bsengine_core::ScreenSpaceReflections;
+use bsengine_core::{AmbientOcclusion, Bloom, ToneMap, ToneMappingMode};
 use bsengine_rhi_wgpu::decals::DecalDraw;
-use common::{Draw, Harness, Pixels, Scene};
-use glam::{Mat4, Vec3};
+use bsengine_rhi_wgpu::{ReflectionProbeParams, SpotLightEntry};
+use common::{Draw, Harness, Light, Pixels, Scene};
+use glam::{Mat4, Quat, Vec3};
 
 /// A white texture whose left texel has alpha `left` and right texel alpha
 /// 255. Filtered across a cube face's UVs (repeat addressing, texel centres
@@ -37,6 +44,17 @@ fn scene(cube: u64, pane: Draw) -> Scene {
         ],
         camera_pos: Vec3::new(0.0, 4.0, 7.0),
         look_at: Vec3::new(0.0, 1.0, 0.0),
+        // Towards the camera: the pane's shadow falls in front of it, out of
+        // what its holes show (see the file's comment).
+        light: Light {
+            direction: Vec3::new(-0.3, -0.8, 0.5).normalize(),
+            ..Light::default()
+        },
+        // Off: the reference pane at opacity 0 writes no depth, so its base
+        // has none of the occlusion the solid pane's has -- and that strip
+        // is in the shadow the clipped pane casts with holes, where the
+        // references must agree for the comparison to leave it out.
+        ssao: Some(AmbientOcclusion::default().disabled()),
         ..Default::default()
     }
 }
@@ -44,7 +62,10 @@ fn scene(cube: u64, pane: Draw) -> Scene {
 /// One frame, in a harness of its own: what reads last frame (the
 /// reflections' history) must not carry one render into the next.
 fn render(make: impl FnOnce(&mut Harness, u64) -> Scene) -> Pixels {
-    let mut h = Harness::new();
+    render_in(Harness::new(), make)
+}
+
+fn render_in(mut h: Harness, make: impl FnOnce(&mut Harness, u64) -> Scene) -> Pixels {
     let cube = h.cube();
     let s = make(&mut h, cube);
     h.render(&s);
@@ -204,6 +225,11 @@ fn the_floor_behind_a_hole_reflects_as_the_floor() {
     let mirror = |mut s: Scene, ssr: bool| {
         s.draws[0].roughness = 0.02;
         s.ssr = ssr.then(ScreenSpaceReflections::default);
+        // No sun: in its shadow in front of the pane the references differ
+        // by the pane's reflection (the opacity-0 one reflects nothing), and
+        // that shadow is the clipped pane's with holes -- shadows are the
+        // tests below, the reflections are this one.
+        s.light.color = Vec3::ZERO;
         // A bright wall behind the pane, for the floor seen through the
         // holes to reflect -- with only the sky above it, a reflection is
         // the sky the floor already shows without one.
@@ -271,5 +297,230 @@ fn a_blended_draws_alpha_includes_its_textures() {
         "alpha 128 at opacity 0.996 must blend as opacity 0.5: {} pixels differ, by up to {}",
         textured.differing_pixels(&by_opacity),
         textured.max_channel_diff(&by_opacity)
+    );
+}
+
+/// A floor seen from straight above, lit by `light` alone, under a 2 x 2
+/// pane at height 2 whose top face is the half-alpha texture: from overhead
+/// the clipped half's hole shows the floor, and the light's shadow of the
+/// pane reaches past the pane's own outline on the floor.
+fn overhead(cube: u64, pane: Draw, light: Light) -> Scene {
+    Scene {
+        draws: vec![
+            Draw::new(cube, Vec3::ZERO)
+                .scaled(Vec3::new(40.0, 0.2, 40.0), Vec3::new(0.0, -0.1, 0.0))
+                .colour(Vec3::ONE)
+                .roughness(1.0),
+            pane.scaled(Vec3::new(2.0, 0.1, 2.0), Vec3::new(0.0, 2.0, 0.0))
+                .colour(Vec3::new(0.9, 0.9, 0.2)),
+        ],
+        camera_pos: Vec3::new(0.0, 6.0, 0.01),
+        look_at: Vec3::ZERO,
+        light,
+        // Hard edges: a filtered one blurs the shadow's seam into a line of
+        // pixels that are neither reference, along the whole shadow.
+        soft_shadows: false,
+        bloom: Some(Bloom::default().disabled()),
+        ssao: Some(AmbientOcclusion::default().disabled()),
+        tone_map: Some(ToneMap::new(ToneMappingMode::None)),
+        ..Scene::default()
+    }
+}
+
+/// No ambient: the floor's only light is `light`'s, so a shadow is dark.
+fn only(light: Light) -> Light {
+    Light {
+        ambient: Vec3::ZERO,
+        ..light
+    }
+}
+
+/// The shadow of a clipped pane has the pane's holes. References: the
+/// floor with no pane (`open`) and the pane whole (`whole`); every pixel
+/// where they differ is the pane's or its shadow's, and the clipped pane's
+/// must be one or the other exactly -- its hole and the hole's shadow as
+/// `open`, its kept half and that half's shadow as `whole`.
+///
+/// The hard side: through the hole a pane whose shadow did not clip leaves
+/// its shadow on the floor, which is neither the lit floor of `open` nor
+/// the pane `whole` shows there; and the hole's shadow beyond the pane's
+/// outline is `whole`'s, not `open`'s. Premise: `whole` does shade the
+/// floor, past the pane, where `open` is lit.
+///
+/// Run with instancing (each shadow pass's batches, the clipped casters
+/// left out of them) and without it (`RenderCaps::instancing` off, as on an
+/// adapter without vertex storage: one loop per pass, the clipped casters
+/// skipped in it) -- two paths into the same clip pipelines.
+fn assert_shadow_clips(what: &str, light: Light) {
+    for instanced in [true, false] {
+        let what = &format!("{what}, instancing {instanced}");
+        // Premise: the path named is the path taken -- on an adapter that
+        // cannot instance, both runs would be the second.
+        assert_eq!(
+            Harness::new_with_caps(|caps| caps.instancing &= instanced)
+                .render_caps()
+                .instancing,
+            instanced,
+            "premise of {what}: this adapter's instancing"
+        );
+        assert_shadow_clips_in(what, light.clone(), || {
+            Harness::new_with_caps(|caps| caps.instancing &= instanced)
+        });
+    }
+}
+
+fn assert_shadow_clips_in(what: &str, light: Light, harness: impl Fn() -> Harness) {
+    let open = render_in(harness(), |_, cube| {
+        let mut s = overhead(cube, Draw::new(cube, Vec3::ZERO), only(light.clone()));
+        s.draws.pop();
+        s
+    });
+    let whole = render_in(harness(), |h, cube| {
+        let t = half_alpha_texture(h, 255);
+        overhead(
+            cube,
+            Draw::new(cube, Vec3::ZERO).textured(t).clipped(0.5),
+            only(light.clone()),
+        )
+    });
+    let clipped = render_in(harness(), |h, cube| {
+        let t = half_alpha_texture(h, 0);
+        overhead(
+            cube,
+            Draw::new(cube, Vec3::ZERO).textured(t).clipped(0.5),
+            only(light.clone()),
+        )
+    });
+    let shaded = (0..open.height)
+        .flat_map(|y| (0..open.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| open.at(x, y)[0] > 40 && whole.at(x, y)[0] < 5)
+        .count();
+    assert!(
+        shaded > 300,
+        "premise of {what}: the whole pane shades only {shaded} pixels of lit floor"
+    );
+    assert_halves(what, &split(&clipped, &open, &whole));
+}
+
+/// A spot light, pointing down from above the pane.
+fn spot_down(position: Vec3) -> SpotLightEntry {
+    let direction = Vec3::NEG_Y;
+    let rotation = Quat::from_rotation_arc(Vec3::NEG_Z, direction);
+    SpotLightEntry {
+        baked: false,
+        position,
+        direction,
+        right: rotation * Vec3::X,
+        color: Vec3::ONE,
+        intensity: 6.0,
+        range: 12.0,
+        inner_angle: 49.0_f32.to_radians(),
+        outer_angle: 50.0_f32.to_radians(),
+        cookie: None,
+        cookie_is_profile: false,
+        shadows: true,
+    }
+}
+
+/// The sun's cascades, tilted along the seam (z; the top face's u runs
+/// along x): each half's shadow is its own half moved 2 along z, so the
+/// hole's shadow reaches past the pane's outline, where the camera sees it,
+/// and the floor seen through the hole is under no shadow of the kept half.
+#[test]
+fn a_clipped_pane_casts_the_suns_shadow_with_its_holes() {
+    assert_shadow_clips(
+        "under the sun",
+        Light {
+            direction: Vec3::new(0.0, -1.0, 1.0).normalize(),
+            color: Vec3::ONE,
+            ..Light::default()
+        },
+    );
+}
+
+/// A spot light's layer: the same pipeline as the cascades, its own pass.
+#[test]
+fn a_clipped_pane_casts_a_spot_lights_shadow_with_its_holes() {
+    assert_shadow_clips(
+        "under a spot light",
+        Light {
+            color: Vec3::ZERO,
+            spots: vec![spot_down(Vec3::new(0.0, 4.0, 0.0))],
+            ..Light::default()
+        },
+    );
+}
+
+/// A point light's cube: a pipeline and a pass of its own.
+#[test]
+fn a_clipped_pane_casts_a_point_lights_shadow_with_its_holes() {
+    assert_shadow_clips(
+        "under a point light",
+        Light {
+            points: vec![common::PointLight {
+                position: Vec3::new(0.0, 4.0, 0.0),
+                color: Vec3::ONE,
+                intensity: 6.0,
+                range: 12.0,
+            }],
+            color: Vec3::ZERO,
+            ..Light::default()
+        },
+    );
+}
+
+/// A reflection probe's capture clips as the screen does. The only light
+/// in the room is an emissive ceiling the camera never sees -- it looks
+/// down at a mirror floor, which shows what the probe captured. The
+/// ceiling at texture alpha 0 under a cutoff is not there for the screen;
+/// a capture that drew it anyway would show it red in the mirror.
+#[test]
+fn a_probe_does_not_capture_what_is_clipped() {
+    let room = |h: &mut Harness, alpha: u8| {
+        let (plane, cube) = (h.plane(), h.cube());
+        let t = h.two_colour_texture([255, 255, 255, alpha], [255, 255, 255, alpha]);
+        Scene {
+            draws: vec![
+                Draw::new(plane, Vec3::ZERO)
+                    .scaled(Vec3::new(40.0, 1.0, 40.0), Vec3::ZERO)
+                    .colour(Vec3::ONE)
+                    .metallic(1.0)
+                    .roughness(0.05),
+                Draw::new(cube, Vec3::ZERO)
+                    .scaled(Vec3::new(40.0, 0.2, 40.0), Vec3::new(0.0, 4.1, 0.0))
+                    .colour(Vec3::ZERO)
+                    .emissive(Vec3::new(3.0, 0.0, 0.0))
+                    .textured(t)
+                    .clipped(0.5),
+            ],
+            light: only(Light {
+                color: Vec3::ZERO,
+                ..Light::default()
+            }),
+            camera_pos: Vec3::new(0.0, 3.0, 2.0),
+            look_at: Vec3::ZERO,
+            reflection_probes: vec![ReflectionProbeParams {
+                center: Vec3::new(0.0, 2.0, 0.0),
+                half_extents: Vec3::new(8.0, 3.0, 8.0),
+                box_projection: false,
+                intensity: 1.0,
+                realtime: false,
+                blend_distance: 0.0,
+            }],
+            ..Scene::default()
+        }
+    };
+    // Red against the mean of green and blue: the clear colour the probe
+    // captures where nothing is drawn is grey, not black.
+    let red_bias = |p: [u8; 4]| p[0] as f32 - 0.5 * (p[1] as f32 + p[2] as f32);
+    let kept = render(|h, _| room(h, 255)).centre();
+    let clipped = render(|h, _| room(h, 0)).centre();
+    assert!(
+        red_bias(kept) > 40.0,
+        "premise: the ceiling kept is captured and reflected red: {kept:?}"
+    );
+    assert!(
+        red_bias(clipped).abs() < 4.0,
+        "the ceiling clipped is not captured: the mirror shows {clipped:?}"
     );
 }

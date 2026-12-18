@@ -1492,6 +1492,120 @@ fn fs_point_shadow(in: VertOut) -> @location(0) vec4<f32> {{
     )
 }
 
+/// What a clipping shadow shader reads of its draw: the model uniform up to
+/// `opacity` (a prefix of `ModelUniformData`, as [`UNIFORM_MODEL_DECL`] is)
+/// and the material's albedo texture at group 2 -- the material group's
+/// layout, bound where these pipelines have a third group.
+///
+/// Always the per-object uniform, never the instanced storage view: a
+/// clipping draw needs its own material's texture bound, which no instanced
+/// batch (one mesh, any materials) can give it. So clipped casters are
+/// drawn one at a time, through `model_bind_group`, on every adapter.
+const SHADOW_CLIP_DECL: &str = r#"
+struct ModelUniform {
+    model: mat4x4<f32>,
+    metallic: f32,
+    roughness: f32,
+    alpha_cutoff: f32,
+    _p1: f32,
+    emissive: vec3<f32>,
+    _p2: f32,
+    base_color: vec3<f32>,
+    opacity: f32,
+};
+@group(1) @binding(0) var<uniform> model_data: ModelUniform;
+@group(2) @binding(0) var t_diffuse: texture_2d<f32>;
+@group(2) @binding(1) var s_diffuse: sampler;
+struct VertIn {
+    @builtin(instance_index) instance: u32,
+    @location(0) pos: vec3<f32>,
+    @location(1) col: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+}
+// The test `fs_depth_clip` makes for the depth prepass, and `fs_main` for
+// the colour: albedo texture alpha times opacity, against the cutoff. The
+// same rule in all three, or a pane's shadow has holes where the pane has
+// none (or the other way round).
+fn clip_by_alpha(uv: vec2<f32>) {
+    let alpha = textureSample(t_diffuse, s_diffuse, uv).a * model_data.opacity;
+    if (alpha < model_data.alpha_cutoff) {
+        discard;
+    }
+}
+"#;
+
+/// The directional (and spot) shadow pass for a draw with an
+/// `alpha_cutoff`. `shadow_wgsl` has no fragment stage at all -- depth
+/// comes from rasterisation alone, which is what makes it cheap -- so a
+/// cut-out pane cast a solid rectangle. This adds the one fragment stage
+/// that can drop a texel, for the casters that need it.
+fn shadow_clip_wgsl() -> String {
+    format!(
+        r#"
+struct CascadeUniform {{
+    light_view_proj: mat4x4<f32>,
+}};
+@group(0) @binding(0) var<uniform> cascade: CascadeUniform;
+{SHADOW_CLIP_DECL}
+struct VertOut {{
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}}
+
+@vertex
+fn vs_shadow_clip(in: VertIn) -> VertOut {{
+    var out: VertOut;
+    out.clip_pos = cascade.light_view_proj * model_data.model * vec4<f32>(in.pos, 1.0);
+    out.uv = in.uv;
+    return out;
+}}
+
+@fragment
+fn fs_shadow_clip(in: VertOut) {{
+    clip_by_alpha(in.uv);
+}}
+"#
+    )
+}
+
+/// The point shadow pass for a draw with an `alpha_cutoff`: `fs_point_shadow`
+/// with the same clip in front of it.
+fn point_shadow_clip_wgsl() -> String {
+    format!(
+        r#"
+struct ShadowUniform {{
+    view_proj: mat4x4<f32>,
+    light_pos: vec3<f32>,
+}};
+@group(0) @binding(0) var<uniform> shadow_uniform: ShadowUniform;
+{SHADOW_CLIP_DECL}
+struct VertOut {{
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+}}
+
+@vertex
+fn vs_point_shadow_clip(in: VertIn) -> VertOut {{
+    var out: VertOut;
+    let world = model_data.model * vec4<f32>(in.pos, 1.0);
+    out.clip_pos = shadow_uniform.view_proj * world;
+    out.world_pos = world.xyz;
+    out.uv = in.uv;
+    return out;
+}}
+
+@fragment
+fn fs_point_shadow_clip(in: VertOut) -> @location(0) vec4<f32> {{
+    clip_by_alpha(in.uv);
+    let dist = length(in.world_pos - shadow_uniform.light_pos);
+    return vec4<f32>(dist, 0.0, 0.0, 1.0);
+}}
+"#
+    )
+}
+
 const SKYBOX_WGSL: &str = r#"
 const PI: f32 = 3.14159265358979323846;
 struct SkyUniform {
@@ -1869,6 +1983,12 @@ fn fs_capture(in: VertOut) -> @location(0) vec4<f32> {
     // have no buffer from a probe's point of view.
     camera = capture_camera();
     let s = surface(in);
+    // Clipped as `fs_main` clips (`Material::alpha_cutoff`), or a probe
+    // would reflect a cut-out pane as the solid quad the screen does not
+    // show.
+    if (s.alpha < model_data.alpha_cutoff) {
+        discard;
+    }
     let n = s.normal;
     // The "eye" for this capture is the probe itself: what the probe records
     // is the radiance leaving each surface *toward the probe*.
@@ -4540,6 +4660,9 @@ pub struct WgpuSurface {
     /// shader".
     mapped_draws: MappedDraws,
     shadow_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// [`Self::shadow_pipeline`] for a caster with an `alpha_cutoff`
+    /// (`shadow_clip_wgsl`): directional cascades and spot layers.
+    shadow_clip_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     _shadow_map_texture: crate::profiler::TrackedTexture,
     shadow_map_view: wgpu::TextureView,
     /// One single-layer view per cascade, to render into. A render pass
@@ -4551,6 +4674,8 @@ pub struct WgpuSurface {
     // shadow array view are read back whenever `light_bind_group` is rebuilt.
     shadow_comparison_sampler: wgpu::Sampler,
     point_shadow_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// [`Self::point_shadow_pipeline`] for a caster with an `alpha_cutoff`.
+    point_shadow_clip_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     _point_shadow_color_texture: crate::profiler::TrackedTexture,
     _point_shadow_depth_texture: crate::profiler::TrackedTexture,
     point_shadow_color_full_view: wgpu::TextureView,
@@ -6848,7 +6973,7 @@ impl WgpuSurface {
                 ],
                 immediate_size: 0,
             });
-        let shadow_pipeline = device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let shadow_desc = wgpu::RenderPipelineDescriptor {
             label: Some("shadow pipeline"),
             layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -6878,6 +7003,46 @@ impl WgpuSurface {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
+        };
+        let shadow_pipeline = device.cached_render_pipeline(&shadow_desc);
+        // The same pass for a caster with an `alpha_cutoff` (`shadow_clip_wgsl`):
+        // the same depth state and bias, so a kept texel's depth is the one
+        // the depth-only pipeline would have written, plus a fragment stage
+        // and the material group to drop the rest. A second pipeline rather
+        // than a fragment stage on the first, for the reason the prepass
+        // keeps two (`depth_clip_pipeline`): every other caster keeps the
+        // fragment-less path. Unity's ShadowCaster pass, Unreal's masked
+        // shadow depth and Godot's alpha-scissor shadow all clip by the same
+        // threshold as the colour pass.
+        let shadow_clip_shader = device.cached_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow clip shader"),
+            source: wgpu::ShaderSource::Wgsl(shadow_clip_wgsl().into()),
+        });
+        let shadow_clip_layout = device.cached_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow clip pipeline layout"),
+            bind_group_layouts: &[
+                Some(&cascade_uniform_bgl),
+                Some(&model_bgl),
+                Some(material_textures.layout()),
+            ],
+            immediate_size: 0,
+        });
+        let shadow_clip_pipeline = device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow clip pipeline"),
+            layout: Some(&shadow_clip_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_clip_shader,
+                entry_point: Some("vs_shadow_clip"),
+                buffers: &[Some(vertex_buffer_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_clip_shader,
+                entry_point: Some("fs_shadow_clip"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            ..shadow_desc.clone()
         });
 
         let point_shadow_shader = device.cached_shader_module(wgpu::ShaderModuleDescriptor {
@@ -6897,19 +7062,71 @@ impl WgpuSurface {
                 ],
                 immediate_size: 0,
             });
-        let point_shadow_pipeline =
+        let point_shadow_desc = wgpu::RenderPipelineDescriptor {
+            label: Some("point shadow pipeline"),
+            layout: Some(&point_shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &point_shadow_shader,
+                entry_point: Some("vs_point_shadow"),
+                buffers: &[Some(vertex_buffer_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &point_shadow_shader,
+                entry_point: Some("fs_point_shadow"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R32Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        };
+        let point_shadow_pipeline = device.cached_render_pipeline(&point_shadow_desc);
+        // `shadow_clip_pipeline`'s counterpart for the point lights' cubes.
+        let point_shadow_clip_shader = device.cached_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("point shadow clip shader"),
+            source: wgpu::ShaderSource::Wgsl(point_shadow_clip_wgsl().into()),
+        });
+        let point_shadow_clip_layout =
+            device.cached_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("point shadow clip pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&point_shadow_uniform_bgl),
+                    Some(&model_bgl),
+                    Some(material_textures.layout()),
+                ],
+                immediate_size: 0,
+            });
+        let point_shadow_clip_pipeline =
             device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("point shadow pipeline"),
-                layout: Some(&point_shadow_pipeline_layout),
+                label: Some("point shadow clip pipeline"),
+                layout: Some(&point_shadow_clip_layout),
                 vertex: wgpu::VertexState {
-                    module: &point_shadow_shader,
-                    entry_point: Some("vs_point_shadow"),
+                    module: &point_shadow_clip_shader,
+                    entry_point: Some("vs_point_shadow_clip"),
                     buffers: &[Some(vertex_buffer_layout.clone())],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &point_shadow_shader,
-                    entry_point: Some("fs_point_shadow"),
+                    module: &point_shadow_clip_shader,
+                    entry_point: Some("fs_point_shadow_clip"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::R32Float,
                         blend: None,
@@ -6917,22 +7134,7 @@ impl WgpuSurface {
                     })],
                     compilation_options: Default::default(),
                 }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: Some(wgpu::Face::Back),
-                    front_face: wgpu::FrontFace::Ccw,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
+                ..point_shadow_desc.clone()
             });
 
         // --- light probe capture (one cube per probe, MAX_BAKED_PROBES of them) ---
@@ -7429,6 +7631,7 @@ impl WgpuSurface {
             material_textures,
             mapped_draws: MappedDraws::default(),
             shadow_pipeline,
+            shadow_clip_pipeline,
             _shadow_map_texture: shadow_map_texture,
             shadow_map_view,
             shadow_cascade_views,
@@ -7436,6 +7639,7 @@ impl WgpuSurface {
             cascade_bind_group,
             shadow_comparison_sampler,
             point_shadow_pipeline,
+            point_shadow_clip_pipeline,
             _point_shadow_color_texture: point_shadow_color_texture,
             _point_shadow_depth_texture: point_shadow_depth_texture,
             point_shadow_color_full_view,
@@ -9301,6 +9505,55 @@ impl WgpuSurface {
         }
     }
 
+    /// Draws the shadow casters with an `alpha_cutoff` into `pass`, through
+    /// `pipeline` (`shadow_clip_pipeline` or `point_shadow_clip_pipeline`),
+    /// one at a time: each binds its own model uniform and its own albedo
+    /// texture, which no instanced batch can. `group0` is the pass's light
+    /// uniform and its dynamic offset, set again because the casters before
+    /// these were drawn through another pipeline. Returns the draw calls
+    /// made and the triangles they drew, for the frame's counters.
+    #[allow(clippy::too_many_arguments)] // the pass's own state, not a frame's
+    fn draw_clipped_casters(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        group0: (&wgpu::BindGroup, u32),
+        casters: &[usize],
+        draw_calls: &[(u64, Mat4, Option<u64>, MaterialParams, Option<String>)],
+        registry: &GpuMeshRegistry,
+        tex_registry: Option<&crate::texture::GpuTextureRegistry>,
+    ) -> (u32, u64) {
+        if casters.is_empty() {
+            return (0, 0);
+        }
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group0.0, &[group0.1]);
+        let (mut draws, mut triangles) = (0u32, 0u64);
+        for &i in casters {
+            let (mesh_id, _, tex_id, mat, _) = &draw_calls[i];
+            let Some(mesh) = registry.get(*mesh_id) else {
+                continue;
+            };
+            // `i` is the draw's index in `draw_calls`, which is its model
+            // uniform's dynamic offset -- as in every other per-object loop.
+            pass.set_bind_group(
+                1,
+                &self.model_bind_group,
+                &[(i as u64 * MODEL_STRIDE) as u32],
+            );
+            let tex_bg = self
+                .material_textures
+                .group(material_texture_ids(*tex_id, mat), tex_registry);
+            pass.set_bind_group(2, tex_bg, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            draws += 1;
+            triangles += (mesh.index_count / 3) as u64;
+        }
+        (draws, triangles)
+    }
+
     /// Renders one full frame: shadow map, main scene pass, post-processing,
     /// skybox, and the game/editor UI overlay, then presents the swapchain.
     /// Returns the ids of any `UiWidget::Button`s clicked this frame.
@@ -10389,8 +10642,19 @@ impl WgpuSurface {
         // Gated on `fast_render` because that mode clears the directional
         // shadow map without drawing into it. The point-shadow passes are
         // not gated, and neither is their batching below.
+        // A caster with an `alpha_cutoff` is in no batch: it is drawn after
+        // them, alone, through the clip pipelines (`draw_clipped_casters`),
+        // and on every adapter -- instanced or not -- since its texture is
+        // its own. `clips` says which; every shadow pass below skips those in
+        // its usual loop and draws them at its end.
+        let clips = |i: usize| draw_calls[i].3.alpha_cutoff > 0.0;
+        let clipped_casters: Vec<usize> = (0..draw_calls.len().min(MAX_OBJECTS))
+            .filter(|&i| clips(i))
+            .collect();
         let directional_batches = if self.instancing_supported && !self.fast_render {
-            let indices: Vec<usize> = (0..draw_calls.len().min(MAX_OBJECTS)).collect();
+            let indices: Vec<usize> = (0..draw_calls.len().min(MAX_OBJECTS))
+                .filter(|&i| !clips(i))
+                .collect();
             crate::instancing::build_batches(&indices, draw_calls, &mut frame_slots)
         } else {
             Vec::new()
@@ -10439,8 +10703,10 @@ impl WgpuSurface {
         let mut point_batches: Vec<Vec<crate::instancing::Batch>> = Vec::new();
         if self.instancing_supported {
             for castable in &point_castable {
+                let unclipped: Vec<usize> =
+                    castable.iter().copied().filter(|&i| !clips(i)).collect();
                 point_batches.push(crate::instancing::build_batches(
-                    castable,
+                    &unclipped,
                     draw_calls,
                     &mut frame_slots,
                 ));
@@ -10520,6 +10786,9 @@ impl WgpuSurface {
                         if i >= MAX_OBJECTS {
                             break;
                         }
+                        if clips(i) {
+                            continue;
+                        }
                         let Some(mesh) = registry.get(*mesh_id) else {
                             continue;
                         };
@@ -10536,6 +10805,21 @@ impl WgpuSurface {
                         frame_triangles += (mesh.index_count / 3) as u64;
                     }
                 }
+                let (draws, triangles) = self.draw_clipped_casters(
+                    &mut shadow_pass,
+                    &self.shadow_clip_pipeline,
+                    (
+                        &self.cascade_bind_group,
+                        (cascade as u64 * CASCADE_STRIDE) as u32,
+                    ),
+                    &clipped_casters,
+                    draw_calls,
+                    registry,
+                    tex_registry,
+                );
+                frame_draw_calls += draws;
+                frame_objects_drawn += draws;
+                frame_triangles += triangles;
             }
         }
 
@@ -10593,6 +10877,9 @@ impl WgpuSurface {
                     if i >= MAX_OBJECTS {
                         break;
                     }
+                    if clips(i) {
+                        continue;
+                    }
                     let Some(mesh) = registry.get(*mesh_id) else {
                         continue;
                     };
@@ -10607,6 +10894,21 @@ impl WgpuSurface {
                     frame_triangles += (mesh.index_count / 3) as u64;
                 }
             }
+            let (draws, triangles) = self.draw_clipped_casters(
+                &mut shadow_pass,
+                &self.shadow_clip_pipeline,
+                (
+                    &self.cascade_bind_group,
+                    ((crate::shadow::MAX_CASCADES + layer) as u64 * CASCADE_STRIDE) as u32,
+                ),
+                &clipped_casters,
+                draw_calls,
+                registry,
+                tex_registry,
+            );
+            frame_draw_calls += draws;
+            frame_objects_drawn += draws;
+            frame_triangles += triangles;
         }
 
         // --- point light shadow passes (linear-distance cube arrays) ---
@@ -10732,6 +11034,9 @@ impl WgpuSurface {
                         }
                     } else {
                         for &i in castable {
+                            if clips(i) {
+                                continue;
+                            }
                             let Some(mesh) = registry.get(draw_calls[i].0) else {
                                 continue;
                             };
@@ -10754,6 +11059,23 @@ impl WgpuSurface {
                             frame_triangles += (mesh.index_count / 3) as u64;
                         }
                     }
+                    // The light's range-culled casters with a cutoff: the same
+                    // `castable` list, so a clipped caster out of range is no
+                    // more drawn than an opaque one.
+                    let clipped: Vec<usize> =
+                        castable.iter().copied().filter(|&i| clips(i)).collect();
+                    let (draws, triangles) = self.draw_clipped_casters(
+                        &mut point_shadow_pass,
+                        &self.point_shadow_clip_pipeline,
+                        (&self.point_shadow_bind_group, uniform_offset),
+                        &clipped,
+                        draw_calls,
+                        registry,
+                        tex_registry,
+                    );
+                    frame_draw_calls += draws;
+                    frame_objects_drawn += draws;
+                    frame_triangles += triangles;
                     point_shadow_pass_counter += 1;
                 }
             }
@@ -13923,6 +14245,21 @@ mod tests {
         let (device, _queue) = pollster::block_on(WgpuSurface::headless_device_for_testing());
         let _instanced = WgpuSurface::compile_shader(&device, &shadow_wgsl(true));
         let _per_object = WgpuSurface::compile_shader(&device, &shadow_wgsl(false));
+    }
+
+    /// The clipping shadow shaders (`shadow_clip_wgsl`,
+    /// `point_shadow_clip_wgsl`) pass naga's validation as the mesh shader
+    /// does: a WGSL error in one would otherwise surface only as a panic
+    /// in whichever test first built a surface.
+    #[test]
+    fn the_shadow_clip_shaders_are_valid() {
+        for (name, source) in [
+            ("shadow_clip.wgsl", shadow_clip_wgsl()),
+            ("point_shadow_clip.wgsl", point_shadow_clip_wgsl()),
+        ] {
+            WgpuSurface::validate_wgsl(name, &source)
+                .unwrap_or_else(|e| panic!("{name} must validate: {e}"));
+        }
     }
 
     /// The terrain shader's tile is [`TERRAIN_TILE_SIZE`], which GI's copy of

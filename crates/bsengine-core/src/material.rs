@@ -39,9 +39,9 @@ pub struct Material {
     /// threshold nothing falls under. Below `opacity` 1 the draw is still
     /// blended, with the pixels under the threshold clipped out of it.
     ///
-    /// The depth prepass clips by the same rule (`fs_depth_clip`); the
-    /// shadow passes and the light probes' and GI's captures do not yet, and
-    /// see the surface whole.
+    /// The depth prepass, the shadow passes (sun, spot and point) and the
+    /// light and reflection probes' capture clip by the same rule. The GI's tracers
+    /// and the offline bake do not yet: a ray stops at the surface whole.
     pub alpha_cutoff: f32,
     /// The tangent-space normal map, as a path (or the name a loaded model
     /// registered an embedded image under); empty for none. Read in the

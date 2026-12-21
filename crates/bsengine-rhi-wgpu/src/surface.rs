@@ -129,6 +129,22 @@ fn fs_ssr_normal(in: VertOut) -> SsrSurfaceOut {
     return out;
 }
 
+// The depth prepass for a lit custom shader's draw with an `alpha_cutoff`
+// (`LitCustomPipelines::depth_clip`): clipped by its `surface`'s alpha, as
+// `fs_main` and `fs_ssr_normal` clip it. `fs_depth_clip` asks only the
+// material's albedo texture, which is the standard material's alpha but
+// not a custom surface's: a shader cutting holes by noise left the prepass
+// solid where the frame had holes, so the decals landed on the air in them
+// and the reflections' trace took that air for a surface. The standard
+// material keeps `fs_depth_clip`, which samples one texture where `surface`
+// samples four.
+@fragment
+fn fs_depth_clip_surface(in: VertOut) {
+    if (surface(in).alpha < model_data.alpha_cutoff) {
+        discard;
+    }
+}
+
 @fragment
 fn fs_main(in: VertOut) -> SceneOut {
     let s = surface(in);
@@ -1683,6 +1699,11 @@ struct CaptureUniform {
     // `camera` a lit custom shader's `surface` reads (below).
     face_forward: vec3<f32>,
     time: f32,
+    // The point light a lit custom shader's clipped caster is drawn into
+    // (`fs_point_shadow_clip_lit`), whose distance that pass stores. Unread
+    // by a capture.
+    light_pos: vec3<f32>,
+    _light_pad: f32,
 };
 // `MESH_WGSL`'s camera, field for field, as the probe is the camera here:
 // a lit custom shader's `surface` is written against the opaque pass, where
@@ -2148,6 +2169,48 @@ fn fs_gi_albedo(in: VertOut) -> GiAlbedoOut {
     };
 }
 
+/// A lit custom shader's shadow casters with an `alpha_cutoff`
+/// (`LitCustomPipelines::shadow_clip`), clipped by its `surface`'s alpha as
+/// `fs_main` clips it. `shadow_clip_wgsl` asks the material's albedo texture,
+/// which is not what a custom surface's alpha is: a shader cutting holes by
+/// noise cast a shadow with the albedo texture's holes, or none.
+///
+/// Entry points of the capture module for the reason `gi_albedo_lit_wgsl`'s
+/// are: it already has every name a lit `surface` reads, and none of the
+/// opaque pass's lighting group -- a shadow pass cannot bind that group, which
+/// holds the very shadow maps it draws into. The view is a capture uniform's
+/// slot of `clip_view_buffer`: the light's matrix as `view_proj`, and as the
+/// camera the frame's own (`probe_pos`, `face_forward`, `time`), so a
+/// surface reading `camera.cam_pos` cuts the shadow's holes where the
+/// screen shows them. Unity's ShadowCaster pass keeps
+/// `_WorldSpaceCameraPos` the camera's in the same way.
+macro_rules! shadow_clip_lit_wgsl {
+    () => {
+        r#"
+@vertex
+fn vs_shadow_clip_lit(in: VertIn) -> VertOut {
+    return capture_vertex(in);
+}
+@fragment
+fn fs_shadow_clip_lit(in: VertOut) {
+    camera = capture_camera();
+    if (surface(in).alpha < model_data.alpha_cutoff) {
+        discard;
+    }
+}
+// `fs_point_shadow`'s distance, for the texels the surface keeps.
+@fragment
+fn fs_point_shadow_clip_lit(in: VertOut) -> @location(0) vec4<f32> {
+    camera = capture_camera();
+    if (surface(in).alpha < model_data.alpha_cutoff) {
+        discard;
+    }
+    return vec4<f32>(length(in.world_pos - capture.light_pos), 0.0, 0.0, 1.0);
+}
+"#
+    };
+}
+
 /// [`capture_shading_wgsl`] for a lit custom shader: the material's maps,
 /// for the `material_surface` its `surface` starts from, and the author's
 /// `surface` itself put in front (`compile_and_store_shader`), as the opaque
@@ -2159,7 +2222,8 @@ fn fs_gi_albedo(in: VertOut) -> GiAlbedoOut {
 const PROBE_CAPTURE_LIT_WGSL: &str = concat!(
     capture_shading_wgsl!(),
     material_surface_wgsl!(),
-    gi_albedo_lit_wgsl!()
+    gi_albedo_lit_wgsl!(),
+    shadow_clip_lit_wgsl!()
 );
 
 /// [`capture_shading_wgsl`] for the terrain: its layers, through the same
@@ -2418,8 +2482,16 @@ const POINT_SHADOW_STRIDE: u64 = 256;
 const PROBE_FACE_SIZE: u32 = 16;
 /// Per-face dynamic-offset stride for `probe_capture_uniform_buffer`, same
 /// 256-byte convention as `MODEL_STRIDE` and `POINT_SHADOW_STRIDE`
-/// (`ProbeCaptureUniformData` is 224 bytes).
+/// (`ProbeCaptureUniformData` is 240 bytes).
 const PROBE_CAPTURE_STRIDE: u64 = 256;
+/// The first point-light face's slot of `clip_view_buffer`: before it, one
+/// slot per slot of `cascade_uniform_buffer` (the cascades, then the spot and
+/// rect layers), at the same index, so a shadow pass's clip view is found
+/// where its cascade uniform is.
+const CLIP_VIEW_POINT_BASE: usize = crate::shadow::MAX_CASCADES + crate::spot_shadow::SHADOW_LAYERS;
+/// Every slot of `clip_view_buffer`: the cascade buffer's, then six faces per
+/// point light, in the order of `point_shadow_uniform_buffer`.
+const CLIP_VIEW_SLOTS: usize = CLIP_VIEW_POINT_BASE + MAX_POINT_LIGHTS * 6;
 /// Far plane of each probe capture frustum. A probe integrates the whole
 /// sphere around it, so this is "how far away scene geometry still counts",
 /// not a light range -- generous, because a wall that falls outside it simply
@@ -2915,6 +2987,10 @@ struct ProbeCaptureUniformData {
     face_forward: [f32; 3],
     /// The frame's `camera.time`, for a lit custom shader's `surface`.
     time: f32,
+    /// The point light whose cube face this view is, for a lit custom
+    /// shader's clipped caster (`clip_view_buffer`); zero for a capture.
+    light_pos: [f32; 3],
+    _light_pad: f32,
 }
 
 // The dynamic offset of face `n` is `n * PROBE_CAPTURE_STRIDE`, so a struct
@@ -4061,6 +4137,145 @@ fn gi_albedo_lit_desc<'a>(
     }
 }
 
+/// The depth prepass for a draw with an `alpha_cutoff`: the depth-only
+/// prepass's vertex stage (`vs_main`, both vertex buffers) and depth state,
+/// plus `fragment` to drop what is clipped -- `fs_depth_clip` for the
+/// standard material, `fs_depth_clip_surface` for a lit custom shader's
+/// `module`. One description for both, so the two cannot drift from each
+/// other; `depth_prepass_desc` is the same but for the fragment stage.
+fn depth_clip_desc<'a>(
+    label: &'a str,
+    module: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::PipelineLayout,
+    fragment: &'a str,
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_main"),
+            buffers: &MESH_VERTEX_BUFFERS,
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fragment),
+            targets: &[],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            // No bias, as the depth-only prepass has none: the decals
+            // project onto this depth.
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    }
+}
+
+/// The directional (and spot) shadow pass for a caster with an
+/// `alpha_cutoff`: the depth-only shadow pipeline's state and bias, so a kept
+/// texel's depth is the one that pipeline would have written, plus a
+/// fragment stage to drop the rest. For the standard material's
+/// `shadow_clip_wgsl` and a lit custom shader's capture module
+/// (`shadow_clip_lit_wgsl`) alike, so the two cannot drift.
+fn shadow_clip_desc<'a>(
+    label: &'a str,
+    module: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::PipelineLayout,
+    vertex: &'a str,
+    fragment: &'a str,
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vertex),
+            buffers: &MESH_VERTEX_BUFFERS[..1],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fragment),
+            targets: &[],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: SHADOW_DEPTH_BIAS,
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    }
+}
+
+/// The directional and spot shadow pipelines' depth bias: the depth-only
+/// one's and the clipping ones' (`shadow_clip_desc`), which must agree or a
+/// clipped caster's kept texels would self-shadow differently from an
+/// opaque caster's.
+const SHADOW_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: 2,
+    slope_scale: 2.0,
+    clamp: 0.0,
+};
+
+/// The point shadow pass's one target: each texel's distance to the light.
+const POINT_SHADOW_TARGETS: [Option<wgpu::ColorTargetState>; 1] = [Some(wgpu::ColorTargetState {
+    format: wgpu::TextureFormat::R32Float,
+    blend: None,
+    write_mask: wgpu::ColorWrites::ALL,
+})];
+
+/// [`shadow_clip_desc`]'s counterpart for the point lights' cubes: the point
+/// shadow pipeline's state (no bias, the distance target).
+fn point_shadow_clip_desc<'a>(
+    label: &'a str,
+    module: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::PipelineLayout,
+    vertex: &'a str,
+    fragment: &'a str,
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    wgpu::RenderPipelineDescriptor {
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fragment),
+            targets: &POINT_SHADOW_TARGETS,
+            compilation_options: Default::default(),
+        }),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        ..shadow_clip_desc(label, module, layout, vertex, fragment)
+    }
+}
+
 /// The opaque pass, for the standard material and a lit custom shader's
 /// `module` (see [`ssr_normal_desc`]).
 fn opaque_mesh_desc<'a>(
@@ -4270,6 +4485,16 @@ struct LitCustomPipelines {
     /// refused here (`compile_and_store_shader`), as the light it would read is
     /// not this prepass's to give.
     ssr_normal: std::sync::Arc<wgpu::RenderPipeline>,
+    /// The depth prepass for its draws with an `alpha_cutoff`, clipped by its
+    /// `surface`'s alpha (`fs_depth_clip_surface`), on the reflections'
+    /// prepass layout as the standard `depth_clip_pipeline` is.
+    depth_clip: std::sync::Arc<wgpu::RenderPipeline>,
+    /// Its casters with an `alpha_cutoff` in the directional and spot shadow
+    /// passes, then in the point lights' (`shadow_clip_lit_wgsl`), clipped by
+    /// its `surface`'s alpha. From the capture's module, so `None` exactly
+    /// when `capture` is: such a caster is then clipped by its material's
+    /// albedo texture, as every caster was before.
+    shadow_clip: Option<[std::sync::Arc<wgpu::RenderPipeline>; 2]>,
     /// For `opacity < 1`, blended and masked as the standard material is.
     transparent: std::sync::Arc<wgpu::RenderPipeline>,
     transparent_msaa: Option<std::sync::Arc<wgpu::RenderPipeline>>,
@@ -4367,6 +4592,8 @@ impl crate::gi_albedo::LitSurfaces for LitGiAlbedo<'_> {
             cascade_layer: 0,
             face_forward: [0.0, 0.0, -1.0],
             time: self.time,
+            light_pos: [0.0; 3],
+            _light_pad: 0.0,
         };
         // As the opaque pass fills it, but with no lightmap: an albedo is
         // what the light is made from, not lit by it.
@@ -4484,6 +4711,9 @@ struct CustomShaderJob {
     /// For a lit shader whose `surface` also compiles under a probe
     /// capture's shading: that source, and the capture's layout.
     capture: Option<(String, std::sync::Arc<wgpu::PipelineLayout>)>,
+    /// The layout of a lit shader's clipped casters' pipelines, made from
+    /// the capture's module (`WgpuSurface::shadow_clip_lit_layout`).
+    shadow_clip_layout: std::sync::Arc<wgpu::PipelineLayout>,
 }
 
 impl CustomShaderJob {
@@ -4527,34 +4757,61 @@ impl CustomShaderJob {
                 &shader,
                 &self.pipeline_layout,
             );
-            let (capture, gi_albedo) = self
-                .capture
-                .as_ref()
-                .map(|(wgsl, layout)| {
-                    let module = crate::pipeline_cache::create_shader_module(
-                        &self.device,
-                        wgpu::ShaderModuleDescriptor {
-                            label: Some("lit custom capture shader"),
-                            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-                        },
-                    );
-                    let capture = [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
-                        make(&capture_pipeline_desc(
-                            "lit custom capture pipeline",
-                            &module,
-                            layout,
-                            front_face,
-                        ))
-                    });
-                    (capture, make(&gi_albedo_lit_desc(&module, layout)))
-                })
-                .unzip();
+            let from_capture = self.capture.as_ref().map(|(wgsl, layout)| {
+                let module = crate::pipeline_cache::create_shader_module(
+                    &self.device,
+                    wgpu::ShaderModuleDescriptor {
+                        label: Some("lit custom capture shader"),
+                        source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                    },
+                );
+                let capture = [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
+                    make(&capture_pipeline_desc(
+                        "lit custom capture pipeline",
+                        &module,
+                        layout,
+                        front_face,
+                    ))
+                });
+                let shadow_clip = [
+                    make(&shadow_clip_desc(
+                        "lit custom shadow clip pipeline",
+                        &module,
+                        &self.shadow_clip_layout,
+                        "vs_shadow_clip_lit",
+                        "fs_shadow_clip_lit",
+                    )),
+                    make(&point_shadow_clip_desc(
+                        "lit custom point shadow clip pipeline",
+                        &module,
+                        &self.shadow_clip_layout,
+                        "vs_shadow_clip_lit",
+                        "fs_point_shadow_clip_lit",
+                    )),
+                ];
+                (
+                    capture,
+                    make(&gi_albedo_lit_desc(&module, layout)),
+                    shadow_clip,
+                )
+            });
+            let (capture, gi_albedo, shadow_clip) = match from_capture {
+                Some((c, g, s)) => (Some(c), Some(g), Some(s)),
+                None => (None, None, None),
+            };
             LitCustomPipelines {
                 ssr_normal: make(&ssr_normal_desc(
                     "lit custom ssr normal pipeline",
                     &shader,
                     &self.ssr_normal_layout,
                 )),
+                depth_clip: make(&depth_clip_desc(
+                    "lit custom depth clip prepass pipeline",
+                    &shader,
+                    &self.ssr_normal_layout,
+                    "fs_depth_clip_surface",
+                )),
+                shadow_clip,
                 transparent: make(&transparent_desc),
                 transparent_msaa: make_msaa(&transparent_desc),
                 capture,
@@ -4631,6 +4888,14 @@ pub struct WgpuSurface {
     ssr_normal_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     /// Its layout, for a lit custom shader's own (`LitCustomPipelines`).
     ssr_normal_layout: std::sync::Arc<wgpu::PipelineLayout>,
+    /// The layout of a lit custom shader's clipped casters' pipelines
+    /// (`LitCustomPipelines::shadow_clip`), handed to its compile.
+    shadow_clip_lit_layout: std::sync::Arc<wgpu::PipelineLayout>,
+    /// Their group 0: one capture uniform per shadow view
+    /// ([`CLIP_VIEW_SLOTS`]), the light's matrix and the frame's camera,
+    /// staged before the shadow passes when a frame has such a caster.
+    clip_view_buffer: wgpu::Buffer,
+    clip_view_bind_group: wgpu::BindGroup,
     /// Group 2 of [`Self::ssr_normal_pipeline`]: nothing.
     empty_bind_group: wgpu::BindGroup,
     camera_buffer: wgpu::Buffer,
@@ -6994,11 +7259,7 @@ impl WgpuSurface {
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                },
+                bias: SHADOW_DEPTH_BIAS,
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
@@ -7027,23 +7288,13 @@ impl WgpuSurface {
             ],
             immediate_size: 0,
         });
-        let shadow_clip_pipeline = device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shadow clip pipeline"),
-            layout: Some(&shadow_clip_layout),
-            vertex: wgpu::VertexState {
-                module: &shadow_clip_shader,
-                entry_point: Some("vs_shadow_clip"),
-                buffers: &[Some(vertex_buffer_layout.clone())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shadow_clip_shader,
-                entry_point: Some("fs_shadow_clip"),
-                targets: &[],
-                compilation_options: Default::default(),
-            }),
-            ..shadow_desc.clone()
-        });
+        let shadow_clip_pipeline = device.cached_render_pipeline(&shadow_clip_desc(
+            "shadow clip pipeline",
+            &shadow_clip_shader,
+            &shadow_clip_layout,
+            "vs_shadow_clip",
+            "fs_shadow_clip",
+        ));
 
         let point_shadow_shader = device.cached_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("point shadow shader"),
@@ -7114,28 +7365,13 @@ impl WgpuSurface {
                 ],
                 immediate_size: 0,
             });
-        let point_shadow_clip_pipeline =
-            device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("point shadow clip pipeline"),
-                layout: Some(&point_shadow_clip_layout),
-                vertex: wgpu::VertexState {
-                    module: &point_shadow_clip_shader,
-                    entry_point: Some("vs_point_shadow_clip"),
-                    buffers: &[Some(vertex_buffer_layout.clone())],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &point_shadow_clip_shader,
-                    entry_point: Some("fs_point_shadow_clip"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R32Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                ..point_shadow_desc.clone()
-            });
+        let point_shadow_clip_pipeline = device.cached_render_pipeline(&point_shadow_clip_desc(
+            "point shadow clip pipeline",
+            &point_shadow_clip_shader,
+            &point_shadow_clip_layout,
+            "vs_point_shadow_clip",
+            "fs_point_shadow_clip",
+        ));
 
         // --- light probe capture (one cube per probe, MAX_BAKED_PROBES of them) ---
         let probe_capture_texture = crate::profiler::create_tracked_texture(
@@ -7429,16 +7665,47 @@ impl WgpuSurface {
         // depth-only path, whose depth the GPU can test before any shading
         // -- why Unreal draws its Masked materials apart from its opaque
         // ones in its own prepass.
-        let depth_clip_pipeline = device.cached_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("depth clip prepass pipeline"),
-            layout: Some(&ssr_normal_layout),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_depth_clip"),
-                targets: &[],
-                compilation_options: Default::default(),
-            }),
-            ..depth_prepass_desc.clone()
+        let depth_clip_pipeline = device.cached_render_pipeline(&depth_clip_desc(
+            "depth clip prepass pipeline",
+            &shader,
+            &ssr_normal_layout,
+            "fs_depth_clip",
+        ));
+        // A lit custom shader's clipped casters (`shadow_clip_lit_wgsl`): its
+        // capture module's groups 0, 1 and 3 -- a view in `clip_view_buffer`,
+        // the model, the material's maps -- and an empty group 2 where the
+        // capture has the lights, as a shadow pass cannot bind the shadow
+        // maps it is drawing into.
+        let shadow_clip_lit_layout =
+            device.cached_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lit custom shadow clip pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&probe_capture_bgl),
+                    Some(&model_bgl),
+                    Some(&empty_bgl),
+                    Some(material_textures.layout()),
+                ],
+                immediate_size: 0,
+            });
+        let clip_view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lit custom shadow clip views"),
+            size: PROBE_CAPTURE_STRIDE * CLIP_VIEW_SLOTS as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let clip_view_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lit custom shadow clip views bg"),
+            layout: &probe_capture_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &clip_view_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(
+                        std::mem::size_of::<ProbeCaptureUniformData>() as u64
+                    ),
+                }),
+            }],
         });
         let empty_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("empty bg"),
@@ -7615,6 +7882,9 @@ impl WgpuSurface {
             depth_clip_pipeline,
             ssr_normal_pipeline,
             ssr_normal_layout,
+            shadow_clip_lit_layout,
+            clip_view_buffer,
+            clip_view_bind_group,
             empty_bind_group,
             camera_buffer,
             camera_bind_group,
@@ -8494,6 +8764,8 @@ impl WgpuSurface {
                     cascade_layer,
                     face_forward: CUBE_FACE_DIRS[face].0.to_array(),
                     time: self.capture_time,
+                    light_pos: [0.0; 3],
+                    _light_pad: 0.0,
                 };
                 self.queue.write_buffer(
                     &self.probe_capture_uniform_buffer,
@@ -9512,12 +9784,19 @@ impl WgpuSurface {
     /// uniform and its dynamic offset, set again because the casters before
     /// these were drawn through another pipeline. Returns the draw calls
     /// made and the triangles they drew, for the frame's counters.
+    ///
+    /// A caster drawn with a lit custom shader is clipped by that shader's
+    /// `surface` instead (`LitCustomPipelines::shadow_clip`, `kind` 0 for the
+    /// directional and spot passes, 1 for the point lights'), through the
+    /// view `clip_view` of `clip_view_buffer` -- staged by `render_frame`
+    /// when a frame has such a caster -- with the maps at group 3.
     #[allow(clippy::too_many_arguments)] // the pass's own state, not a frame's
     fn draw_clipped_casters(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &wgpu::RenderPipeline,
         group0: (&wgpu::BindGroup, u32),
+        (kind, clip_view): (usize, usize),
         casters: &[usize],
         draw_calls: &[(u64, Mat4, Option<u64>, MaterialParams, Option<String>)],
         registry: &GpuMeshRegistry,
@@ -9526,14 +9805,35 @@ impl WgpuSurface {
         if casters.is_empty() {
             return (0, 0);
         }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group0.0, &[group0.1]);
+        // The pipeline the pass has now, so a run of casters with one shader
+        // sets it (and its group 0) once.
+        let mut bound: Option<&wgpu::RenderPipeline> = None;
         let (mut draws, mut triangles) = (0u32, 0u64);
         for &i in casters {
-            let (mesh_id, _, tex_id, mat, _) = &draw_calls[i];
+            let (mesh_id, _, tex_id, mat, custom_path) = &draw_calls[i];
             let Some(mesh) = registry.get(*mesh_id) else {
                 continue;
             };
+            let lit = custom_path
+                .as_deref()
+                .and_then(|p| self.lit_custom_pipelines.get(p))
+                .and_then(|l| l.shadow_clip.as_ref())
+                .map(|s| &*s[kind]);
+            let wanted = lit.unwrap_or(pipeline);
+            if !bound.is_some_and(|b| std::ptr::eq(b, wanted)) {
+                pass.set_pipeline(wanted);
+                if lit.is_some() {
+                    pass.set_bind_group(
+                        0,
+                        &self.clip_view_bind_group,
+                        &[(clip_view as u64 * PROBE_CAPTURE_STRIDE) as u32],
+                    );
+                    pass.set_bind_group(2, &self.empty_bind_group, &[]);
+                } else {
+                    pass.set_bind_group(0, group0.0, &[group0.1]);
+                }
+                bound = Some(wanted);
+            }
             // `i` is the draw's index in `draw_calls`, which is its model
             // uniform's dynamic offset -- as in every other per-object loop.
             pass.set_bind_group(
@@ -9544,7 +9844,9 @@ impl WgpuSurface {
             let tex_bg = self
                 .material_textures
                 .group(material_texture_ids(*tex_id, mat), tex_registry);
-            pass.set_bind_group(2, tex_bg, &[]);
+            // The standard pipelines have the maps at group 2, a lit
+            // shader's at 3, where its capture module has them.
+            pass.set_bind_group(if lit.is_some() { 3 } else { 2 }, tex_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -10651,6 +10953,58 @@ impl WgpuSurface {
         let clipped_casters: Vec<usize> = (0..draw_calls.len().min(MAX_OBJECTS))
             .filter(|&i| clips(i))
             .collect();
+        // A lit custom shader's clipped casters draw through views of their
+        // own (`clip_view_buffer`): every shadow view staged here, before
+        // any pass is encoded, for the `write_buffer` ordering reason the
+        // cascades' staging gives. Only on a frame with such a caster.
+        let lit_clipped = clipped_casters.iter().any(|&i| {
+            draw_calls[i]
+                .4
+                .as_deref()
+                .and_then(|p| self.lit_custom_pipelines.get(p))
+                .is_some_and(|l| l.shadow_clip.is_some())
+        });
+        if lit_clipped {
+            let clip_view = |view_proj: Mat4, light_pos: Vec3| ProbeCaptureUniformData {
+                view_proj: view_proj.to_cols_array_2d(),
+                light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                // The frame's camera, not the light: see
+                // `shadow_clip_lit_wgsl`.
+                probe_pos: cam_pos.to_array(),
+                cascade_layer: 0,
+                face_forward: cam_forward.to_array(),
+                time: elapsed_seconds,
+                light_pos: light_pos.to_array(),
+                _light_pad: 0.0,
+            };
+            let mut views: Vec<(usize, ProbeCaptureUniformData)> = Vec::new();
+            for (i, vp) in cascades.view_projs.iter().take(cascade_count).enumerate() {
+                views.push((i, clip_view(*vp, Vec3::ZERO)));
+            }
+            for &(layer, vp) in &shadow_casters {
+                views.push((
+                    crate::shadow::MAX_CASCADES + layer,
+                    clip_view(vp, Vec3::ZERO),
+                ));
+            }
+            for (light_idx, pl) in active_lights.iter().enumerate() {
+                let face_view_projs = point_light_face_view_projs(pl.position, pl.range);
+                for (face, vp) in face_view_projs.iter().enumerate() {
+                    views.push((
+                        CLIP_VIEW_POINT_BASE + light_idx * 6 + face,
+                        clip_view(*vp, pl.position),
+                    ));
+                }
+            }
+            for (slot, data) in views {
+                self.queue.write_buffer(
+                    &self.clip_view_buffer,
+                    slot as u64 * PROBE_CAPTURE_STRIDE,
+                    bytemuck::cast_slice(&[data]),
+                );
+            }
+        }
         let directional_batches = if self.instancing_supported && !self.fast_render {
             let indices: Vec<usize> = (0..draw_calls.len().min(MAX_OBJECTS))
                 .filter(|&i| !clips(i))
@@ -10812,6 +11166,7 @@ impl WgpuSurface {
                         &self.cascade_bind_group,
                         (cascade as u64 * CASCADE_STRIDE) as u32,
                     ),
+                    (0, cascade),
                     &clipped_casters,
                     draw_calls,
                     registry,
@@ -10901,6 +11256,7 @@ impl WgpuSurface {
                     &self.cascade_bind_group,
                     ((crate::shadow::MAX_CASCADES + layer) as u64 * CASCADE_STRIDE) as u32,
                 ),
+                (0, crate::shadow::MAX_CASCADES + layer),
                 &clipped_casters,
                 draw_calls,
                 registry,
@@ -11068,6 +11424,7 @@ impl WgpuSurface {
                         &mut point_shadow_pass,
                         &self.point_shadow_clip_pipeline,
                         (&self.point_shadow_bind_group, uniform_offset),
+                        (1, CLIP_VIEW_POINT_BASE + slot),
                         &clipped,
                         draw_calls,
                         registry,
@@ -11175,14 +11532,22 @@ impl WgpuSurface {
                 // The same `opaque` list and the same model-buffer slots the
                 // main pass uses below.
                 for &i in &opaque {
-                    let (mesh_id, _, tex_id, mat, _) = &draw_calls[i];
+                    let (mesh_id, _, tex_id, mat, custom_path) = &draw_calls[i];
                     let Some(mesh) = registry.get(*mesh_id) else {
                         continue;
                     };
                     // Every pixel is kept at a cutoff of 0, so only a draw
-                    // with one pays for the fragment stage.
+                    // with one pays for the fragment stage. A lit custom
+                    // shader's clips by its own `surface`, on the same
+                    // layout; until its pipelines arrive the draw is the
+                    // standard material, here as in the opaque pass.
                     if mat.alpha_cutoff > 0.0 {
-                        pass.set_pipeline(&self.depth_clip_pipeline);
+                        let lit = custom_path
+                            .as_deref()
+                            .and_then(|p| self.lit_custom_pipelines.get(p));
+                        pass.set_pipeline(
+                            lit.map_or(&*self.depth_clip_pipeline, |l| &*l.depth_clip),
+                        );
                         let tex_bg = self
                             .material_textures
                             .group(material_texture_ids(*tex_id, mat), tex_registry);
@@ -13191,6 +13556,7 @@ impl WgpuSurface {
             lit,
             blends,
             capture,
+            shadow_clip_layout: self.shadow_clip_lit_layout.clone(),
         };
         let verdict = std::sync::Arc::new(std::sync::OnceLock::new());
         let sink = verdict.clone();

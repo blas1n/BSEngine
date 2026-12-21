@@ -40,8 +40,10 @@ pub struct Material {
     /// blended, with the pixels under the threshold clipped out of it.
     ///
     /// The depth prepass, the shadow passes (sun, spot and point) and the
-    /// light and reflection probes' capture clip by the same rule. The GI's tracers
-    /// and the offline bake do not yet: a ray stops at the surface whole.
+    /// light and reflection probes' capture clip by the same rule -- for a
+    /// lit custom shader, by its `surface`'s alpha in every one of them. The
+    /// GI's tracers and the offline bake do not yet: a ray stops at the
+    /// surface whole.
     pub alpha_cutoff: f32,
     /// The tangent-space normal map, as a path (or the name a loaded model
     /// registered an embedded image under); empty for none. Read in the

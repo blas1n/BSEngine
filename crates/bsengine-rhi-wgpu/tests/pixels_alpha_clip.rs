@@ -31,6 +31,26 @@ fn half_alpha_texture(h: &mut Harness, left: u8) -> u64 {
     h.two_colour_texture([255, 255, 255, left], [255, 255, 255, 255])
 }
 
+/// A lit custom shader whose alpha is the material's mirrored: it keeps
+/// exactly the half of a [`half_alpha_texture`] pane the material's own clip
+/// would cut away, and cuts the half it would keep. So wherever a pass clips
+/// by the material's albedo texture rather than by the shader's `surface`,
+/// it clips the other half -- not a few pixels off, the mirror image.
+const MIRRORED: &str = "// bsengine: lit
+fn surface(in: VertOut) -> Surface {
+    var s = material_surface(in);
+    s.alpha = 1.0 - s.alpha;
+    return s;
+}
+";
+
+/// `draw` drawn with [`MIRRORED`], compiled into `h` before it renders.
+fn mirrored(h: &mut Harness, draw: Draw) -> Draw {
+    h.compile_shader("mirrored", MIRRORED)
+        .expect("the mirrored lit shader must compile");
+    draw.shader("mirrored")
+}
+
 /// A big floor, top face at y = 0.5, and a pane standing on it between the
 /// camera and the floor's far part.
 fn scene(cube: u64, pane: Draw) -> Scene {
@@ -199,19 +219,40 @@ fn a_decal_behind_a_hole_lands_on_what_is_behind_it() {
             r,
         )
     });
-    let s = split(&clipped, &behind, &whole);
-    assert_halves("with a decal behind the pane", &s);
-    // Premise: the decal is in the holes -- each of them would be the same
-    // colour without it, and the test would only be the one above.
-    let decal_in_holes = s
-        .as_behind
-        .iter()
-        .filter(|&&(x, y)| behind.at(x, y)[..3] != behind_plain.at(x, y)[..3])
-        .count();
+    // A lit custom shader's holes are its `surface`'s, the mirror image of
+    // the texture's: a prepass clipping by the texture would leave the
+    // decal off in every one of them, and those pixels would be neither
+    // reference.
+    let clipped_lit = render(|h, cube| {
+        let r = red(h);
+        let t = half_alpha_texture(h, 0);
+        let pane = mirrored(h, Draw::new(cube, Vec3::ZERO).textured(t).clipped(0.5));
+        with_decal(scene(cube, pane), r)
+    });
+    for (what, clipped) in [
+        ("with a decal behind the pane", &clipped),
+        ("with a decal behind a lit shader's pane", &clipped_lit),
+    ] {
+        let s = split(clipped, &behind, &whole);
+        assert_halves(what, &s);
+        // Premise: the decal is in the holes -- each of them would be the
+        // same colour without it, and the test would only be the one above.
+        let decal_in_holes = s
+            .as_behind
+            .iter()
+            .filter(|&&(x, y)| behind.at(x, y)[..3] != behind_plain.at(x, y)[..3])
+            .count();
+        assert!(
+            decal_in_holes * 2 > s.as_behind.len(),
+            "premise of {what}: the decal shows in only {decal_in_holes} of {} hole pixels",
+            s.as_behind.len()
+        );
+    }
+    // Premise: the shader's holes are not the texture's -- were they the
+    // same, the lit run would be the plain one again.
     assert!(
-        decal_in_holes * 2 > s.as_behind.len(),
-        "premise: the decal shows in only {decal_in_holes} of {} hole pixels",
-        s.as_behind.len()
+        clipped_lit.differing_pixels(&clipped) > 1000,
+        "premise: the lit shader's holes are where the texture's are"
     );
 }
 
@@ -352,7 +393,12 @@ fn only(light: Light) -> Light {
 /// left out of them) and without it (`RenderCaps::instancing` off, as on an
 /// adapter without vertex storage: one loop per pass, the clipped casters
 /// skipped in it) -- two paths into the same clip pipelines.
-fn assert_shadow_clips(what: &str, light: Light) {
+///
+/// `lit` draws the clipped pane with [`MIRRORED`], whose kept half is the
+/// other one (x = -1 .. 0), and that is the solid half it must render as:
+/// its shadow clipped by the material's texture would be the mirror image,
+/// every pixel of the hole and its shadow wrong.
+fn assert_shadow_clips(what: &str, light: Light, lit: bool) {
     for instanced in [true, false] {
         let what = &format!("{what}, instancing {instanced}");
         // Premise: the path named is the path taken -- on an adapter that
@@ -364,13 +410,13 @@ fn assert_shadow_clips(what: &str, light: Light) {
             instanced,
             "premise of {what}: this adapter's instancing"
         );
-        assert_shadow_clips_in(what, light.clone(), || {
+        assert_shadow_clips_in(what, light.clone(), lit, || {
             Harness::new_with_caps(|caps| caps.instancing &= instanced)
         });
     }
 }
 
-fn assert_shadow_clips_in(what: &str, light: Light, harness: impl Fn() -> Harness) {
+fn assert_shadow_clips_in(what: &str, light: Light, lit: bool, harness: impl Fn() -> Harness) {
     let open = render_in(harness(), |_, cube| {
         let mut s = overhead(cube, Draw::new(cube, Vec3::ZERO), only(light.clone()));
         s.draws.pop();
@@ -386,11 +432,9 @@ fn assert_shadow_clips_in(what: &str, light: Light, harness: impl Fn() -> Harnes
     });
     let clipped = render_in(harness(), |h, cube| {
         let t = half_alpha_texture(h, 0);
-        overhead(
-            cube,
-            Draw::new(cube, Vec3::ZERO).textured(t).clipped(0.5),
-            only(light.clone()),
-        )
+        let pane = Draw::new(cube, Vec3::ZERO).textured(t).clipped(0.5);
+        let pane = if lit { mirrored(h, pane) } else { pane };
+        overhead(cube, pane, only(light.clone()))
     });
     let half = render_in(harness(), |h, cube| {
         let t = half_alpha_texture(h, 255);
@@ -402,7 +446,7 @@ fn assert_shadow_clips_in(what: &str, light: Light, harness: impl Fn() -> Harnes
         s.draws[1].transform = Mat4::from_scale_rotation_translation(
             Vec3::new(1.0, 0.1, 2.0),
             Quat::IDENTITY,
-            Vec3::new(0.5, 2.0, 0.0),
+            Vec3::new(if lit { -0.5 } else { 0.5 }, 2.0, 0.0),
         );
         s
     });
@@ -451,47 +495,78 @@ fn spot_down(position: Vec3) -> SpotLightEntry {
 /// along x): each half's shadow is its own half moved 2 along z, so the
 /// hole's shadow reaches past the pane's outline, where the camera sees it,
 /// and the floor seen through the hole is under no shadow of the kept half.
-#[test]
-fn a_clipped_pane_casts_the_suns_shadow_with_its_holes() {
-    assert_shadow_clips(
-        "under the sun",
-        Light {
-            direction: Vec3::new(0.0, -1.0, 1.0).normalize(),
-            color: Vec3::ONE,
-            ..Light::default()
-        },
-    );
+fn sun() -> Light {
+    Light {
+        direction: Vec3::new(0.0, -1.0, 1.0).normalize(),
+        color: Vec3::ONE,
+        ..Light::default()
+    }
 }
 
 /// A spot light's layer: the same pipeline as the cascades, its own pass.
-#[test]
-fn a_clipped_pane_casts_a_spot_lights_shadow_with_its_holes() {
-    assert_shadow_clips(
-        "under a spot light",
-        Light {
-            color: Vec3::ZERO,
-            spots: vec![spot_down(Vec3::new(0.0, 4.0, 0.0))],
-            ..Light::default()
-        },
-    );
+fn spot() -> Light {
+    Light {
+        color: Vec3::ZERO,
+        spots: vec![spot_down(Vec3::new(0.0, 4.0, 0.0))],
+        ..Light::default()
+    }
 }
 
 /// A point light's cube: a pipeline and a pass of its own.
+///
+/// At 3, nearer the floor (3 below) than the camera is to the pane (4
+/// above): a pass that stored the pane's distance to anything but the light
+/// -- the camera, say, which a lit shader's clip view also carries -- would
+/// store more than any floor texel's distance, and cast no shadow at all.
+/// With the light at 4 the two distances were within the shadow test's
+/// 0.1 of each other over the floor the camera sees, and such a pass
+/// passed.
+fn point() -> Light {
+    Light {
+        points: vec![common::PointLight {
+            position: Vec3::new(0.0, 3.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 6.0,
+            range: 12.0,
+        }],
+        color: Vec3::ZERO,
+        ..Light::default()
+    }
+}
+
+#[test]
+fn a_clipped_pane_casts_the_suns_shadow_with_its_holes() {
+    assert_shadow_clips("under the sun", sun(), false);
+}
+
+#[test]
+fn a_clipped_pane_casts_a_spot_lights_shadow_with_its_holes() {
+    assert_shadow_clips("under a spot light", spot(), false);
+}
+
 #[test]
 fn a_clipped_pane_casts_a_point_lights_shadow_with_its_holes() {
-    assert_shadow_clips(
-        "under a point light",
-        Light {
-            points: vec![common::PointLight {
-                position: Vec3::new(0.0, 4.0, 0.0),
-                color: Vec3::ONE,
-                intensity: 6.0,
-                range: 12.0,
-            }],
-            color: Vec3::ZERO,
-            ..Light::default()
-        },
-    );
+    assert_shadow_clips("under a point light", point(), false);
+}
+
+/// A lit custom shader's casters clip by its `surface` (its capture
+/// module's `fs_shadow_clip_lit`), in the cascades' passes.
+#[test]
+fn a_lit_shaders_pane_casts_the_suns_shadow_with_its_own_holes() {
+    assert_shadow_clips("a lit shader under the sun", sun(), true);
+}
+
+/// The same, in a spot light's layer.
+#[test]
+fn a_lit_shaders_pane_casts_a_spot_lights_shadow_with_its_own_holes() {
+    assert_shadow_clips("a lit shader under a spot light", spot(), true);
+}
+
+/// The same, in a point light's cube (`fs_point_shadow_clip_lit`, whose
+/// distance is to the light the clip view names).
+#[test]
+fn a_lit_shaders_pane_casts_a_point_lights_shadow_with_its_own_holes() {
+    assert_shadow_clips("a lit shader under a point light", point(), true);
 }
 
 /// A reflection probe's capture clips as the screen does. The only light

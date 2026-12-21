@@ -513,10 +513,18 @@ fn spot() -> Light {
 }
 
 /// A point light's cube: a pipeline and a pass of its own.
+///
+/// At 3, nearer the floor (3 below) than the camera is to the pane (4
+/// above): a pass that stored the pane's distance to anything but the light
+/// -- the camera, say, which a lit shader's clip view also carries -- would
+/// store more than any floor texel's distance, and cast no shadow at all.
+/// With the light at 4 the two distances were within the shadow test's
+/// 0.1 of each other over the floor the camera sees, and such a pass
+/// passed.
 fn point() -> Light {
     Light {
         points: vec![common::PointLight {
-            position: Vec3::new(0.0, 4.0, 0.0),
+            position: Vec3::new(0.0, 3.0, 0.0),
             color: Vec3::ONE,
             intensity: 6.0,
             range: 12.0,

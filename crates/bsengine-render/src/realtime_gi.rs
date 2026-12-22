@@ -152,6 +152,7 @@ pub(crate) fn feed_realtime_gi(world: &mut World, mut sky_cache: Local<SkyCache>
                 emissive_map: r.emissive_map.map(|(id, emissive)| {
                     bsengine_rhi_wgpu::realtime_gi::GiEmissiveMap { id, emissive }
                 }),
+                alpha_clip: r.alpha_clip,
             })
             .collect();
         let dynamics = gi_scene::dynamic_rows(world)
@@ -167,6 +168,7 @@ pub(crate) fn feed_realtime_gi(world: &mut World, mut sky_cache: Local<SkyCache>
                 emissive_map: r.emissive_map.map(|(id, emissive)| {
                     bsengine_rhi_wgpu::realtime_gi::GiEmissiveMap { id, emissive }
                 }),
+                alpha_clip: r.alpha_clip,
             })
             .collect();
         let lights = gi_scene::lights(world, gi_scene::realtime_contribution);

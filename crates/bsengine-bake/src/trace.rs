@@ -254,6 +254,7 @@ mod tests {
             texture: crate::NO_TEXTURE,
             emissive_texture: crate::NO_TEXTURE,
             colors: [Vec3::ONE; 3],
+            alpha_clip: 0.0,
         };
         [
             tri([min, min + u, min + u + v]),

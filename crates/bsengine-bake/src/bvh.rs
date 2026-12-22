@@ -6,7 +6,8 @@
 //! so the tree has to be good, but it is built once per bake and never
 //! refitted.
 
-use glam::Vec3;
+use crate::scene::{BakeTexture, BakeTriangle};
+use glam::{Vec2, Vec3};
 
 /// A triangle's corners, as the tree stores them.
 pub type Tri = [Vec3; 3];
@@ -76,6 +77,22 @@ pub struct Bvh {
     nodes: Vec<Node>,
     order: Vec<u32>,
     tris: Vec<Tri>,
+    /// Each triangle's cutout, by its index ([`Self::with_cutouts`]); empty
+    /// when none clips, so an opaque scene pays one length check a hit.
+    cutouts: Vec<Option<Cutout>>,
+    /// The textures the cutouts read, theirs alone (`Cutout::texture`).
+    cutout_textures: Vec<BakeTexture>,
+}
+
+/// A triangle a ray passes through where its alpha is under `threshold`
+/// ([`BakeTriangle::alpha_clip`]): its corners' uvs, and the texture whose
+/// alpha they read -- an index into `Bvh::cutout_textures`, `None` for an
+/// alpha of 1.
+#[derive(Debug, Clone)]
+struct Cutout {
+    threshold: f32,
+    uv: [Vec2; 3],
+    texture: Option<usize>,
 }
 
 /// Leaves stop splitting at this many triangles: below it a split costs more
@@ -99,6 +116,62 @@ impl Bvh {
         Self::build_capped(tris, MAX_DEPTH)
     }
 
+    /// The tree over a scene's triangles, which lets a ray through each
+    /// one where its alpha is under its [`BakeTriangle::alpha_clip`]: what
+    /// every CPU trace of a scene is built with, so a shadow ray, a bounce
+    /// and a probe's ray all see the same holes. `textures` is what
+    /// [`BakeTriangle::texture`] indexes.
+    pub fn of_scene(triangles: &[BakeTriangle], textures: &[BakeTexture]) -> Self {
+        let bvh = Self::build(&triangles.iter().map(|t| t.positions).collect::<Vec<_>>());
+        bvh.with_cutouts(triangles, textures)
+    }
+
+    /// This tree, its triangles clipping as `triangles` (the ones it was
+    /// built from, in the same order) say. Only the textures a clipping
+    /// triangle reads are kept.
+    pub(crate) fn with_cutouts(
+        mut self,
+        triangles: &[BakeTriangle],
+        textures: &[BakeTexture],
+    ) -> Self {
+        debug_assert_eq!(triangles.len(), self.tris.len());
+        if triangles.iter().all(|t| t.alpha_clip <= 0.0) {
+            return self;
+        }
+        let mut kept = std::collections::HashMap::new();
+        self.cutouts = triangles
+            .iter()
+            .map(|t| {
+                (t.alpha_clip > 0.0).then(|| Cutout {
+                    threshold: t.alpha_clip,
+                    uv: t.uv,
+                    // A texture past the list reads as white, as `trace.rs`
+                    // reads its colour: alpha 1.
+                    texture: textures.get(t.texture as usize).map(|tex| {
+                        *kept.entry(t.texture).or_insert_with(|| {
+                            self.cutout_textures.push(tex.clone());
+                            self.cutout_textures.len() - 1
+                        })
+                    }),
+                })
+            })
+            .collect();
+        self
+    }
+
+    /// Whether a ray meeting triangle `i` at the weights `b1`, `b2` stops
+    /// there, rather than passing through a hole in it.
+    fn stops(&self, i: u32, b1: f32, b2: f32) -> bool {
+        let Some(Some(cut)) = self.cutouts.get(i as usize) else {
+            return true;
+        };
+        let alpha = cut.texture.map_or(1.0, |k| {
+            let uv = cut.uv[0] * (1.0 - b1 - b2) + cut.uv[1] * b1 + cut.uv[2] * b2;
+            self.cutout_textures[k].alpha(uv)
+        });
+        alpha >= cut.threshold
+    }
+
     /// [`Self::build`] with its depth cap named, so a test can make a cap
     /// bite without first finding an input that drives SAH that deep.
     pub(crate) fn build_capped(tris: &[Tri], max_depth: usize) -> Self {
@@ -106,6 +179,8 @@ impl Bvh {
             nodes: Vec::with_capacity(tris.len() * 2),
             order: (0..tris.len() as u32).collect(),
             tris: tris.to_vec(),
+            cutouts: Vec::new(),
+            cutout_textures: Vec::new(),
         };
         if tris.is_empty() {
             return bvh;
@@ -292,7 +367,10 @@ impl Bvh {
             if node.count > 0 {
                 for &i in &self.order[node.start as usize..(node.start + node.count) as usize] {
                     if let Some((t, b1, b2)) = intersect(&self.tris[i as usize], origin, dir) {
-                        if t < limit {
+                        // The cutout last, and only for a hit nearer than
+                        // the best: a texture read is the expensive part,
+                        // and a farther hit is rejected anyway.
+                        if t < limit && self.stops(i, b1, b2) {
                             limit = t;
                             best = Some(Hit {
                                 t,

@@ -43,6 +43,27 @@ struct Params {
 @group(0) @binding(7) var textures: texture_2d_array<f32>;
 @group(0) @binding(8) var textures_sampler: sampler;
 
+// ---- the holes a ray passes through (`bvh.rs::Bvh::stops`) ---------------
+// `trace.wgsl`'s any-hit hook: a clipping triangle (`albedo.w`, its alpha
+// cutoff over its opacity) stops the ray where its texture's alpha is at
+// least that, and an untextured one is alpha 1. Level 0, as the CPU tree
+// reads it: a coarser level averages a leaf's alpha with the gaps beside it
+// and thins the leaf, the reason the mesh shader's clip has no level of its
+// own either.
+fn hit_passes(i: u32, instance: u32, o: vec3<f32>, d: vec3<f32>) -> bool {
+    let threshold = tris[i].albedo.w;
+    if threshold <= 0.0 {
+        return true;
+    }
+    var alpha = 1.0;
+    let layer = tris[i].uv2_texture.z;
+    if layer >= 0.0 {
+        alpha = textureSampleLevel(
+            textures, textures_sampler, tri_uv(i, o, d), i32(layer + 0.5), 0.0).a;
+    }
+    return alpha >= threshold;
+}
+
 // ---- the surface where a ray lands (`trace.rs::World::surface`) ----------
 struct Surface {
     albedo: vec3<f32>,

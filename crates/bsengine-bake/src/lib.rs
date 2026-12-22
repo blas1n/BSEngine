@@ -182,13 +182,7 @@ pub(crate) fn prepare(input: &BakeInput, settings: &BakeSettings) -> Prepared {
     );
     let mut covered = vec![vec![false; (size * size) as usize]; packing.layers as usize];
     let jobs = rasterise(input.triangles, &packing.placements, size, &mut covered);
-    let bvh = Bvh::build(
-        &input
-            .triangles
-            .iter()
-            .map(|t| t.positions)
-            .collect::<Vec<_>>(),
-    );
+    let bvh = Bvh::of_scene(input.triangles, input.textures);
     Prepared {
         packing,
         covered,
@@ -434,6 +428,7 @@ pub(crate) mod fixtures {
                 texture: if glow { NO_TEXTURE } else { 0 },
                 emissive_texture: if glow { 0 } else { NO_TEXTURE },
                 colors: [Vec3::ONE; 3],
+                alpha_clip: 0.0,
             });
         }
         for (renderer, x) in [(0, -2.0), (1, 2.0)] {
@@ -461,6 +456,7 @@ pub(crate) mod fixtures {
                     texture: NO_TEXTURE,
                     emissive_texture: NO_TEXTURE,
                     colors: [Vec3::ONE; 3],
+                    alpha_clip: 0.0,
                 });
             }
         }
@@ -498,6 +494,7 @@ pub(crate) mod fixtures {
             texture: NO_TEXTURE,
             emissive_texture: NO_TEXTURE,
             colors: [Vec3::X, Vec3::Y, Vec3::Z],
+            alpha_clip: 0.0,
         }];
         for (renderer, x) in [(0, -6.0), (1, 6.0)] {
             let q = [
@@ -524,6 +521,7 @@ pub(crate) mod fixtures {
                     texture: NO_TEXTURE,
                     emissive_texture: NO_TEXTURE,
                     colors: [Vec3::ONE; 3],
+                    alpha_clip: 0.0,
                 });
             }
         }
@@ -563,6 +561,101 @@ pub(crate) mod fixtures {
             color: Vec3::splat(2.0),
             contribution: Contribution::Indirect,
         }]
+    }
+
+    /// A 16 x 16 white texture, alpha 0 where u < 0.5 and 1 past it: the
+    /// roof of [`cutout_roof`] with a hole over its x < 0 half.
+    pub(crate) fn holes() -> BakeTexture {
+        BakeTexture {
+            width: 16,
+            height: 16,
+            texels: (0..256)
+                .map(|i| [255, 255, 255, if i % 16 < 8 { 0 } else { 255 }])
+                .collect(),
+        }
+    }
+
+    /// Two 0.5 m receivers facing up at y = 0 -- renderer 0 at x = -2,
+    /// renderer 1 at x = +2 -- under an 8 m black roof 1 m up (`NO_LIGHTMAP`,
+    /// traced only) clipping at `alpha_clip`. With `textured` the roof reads
+    /// [`holes`] as texture 0 through uvs running 0..1 along x from x = -4,
+    /// so it is open over the left receiver and solid over the right; without,
+    /// its alpha is 1 everywhere. Black, so the roof adds no light of its
+    /// own: all either receiver gets is what passes through it or round it.
+    pub(crate) fn cutout_roof(textured: bool, alpha_clip: f32) -> Vec<BakeTriangle> {
+        let p = [
+            Vec3::new(-4.0, 1.0, 4.0),
+            Vec3::new(4.0, 1.0, 4.0),
+            Vec3::new(4.0, 1.0, -4.0),
+            Vec3::new(-4.0, 1.0, -4.0),
+        ];
+        let uv = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let mut out = Vec::new();
+        for [a, b, c] in [[1, 2, 0], [3, 0, 2]] {
+            out.push(BakeTriangle {
+                positions: [p[a], p[b], p[c]],
+                normals: [Vec3::NEG_Y; 3],
+                uv2: [Vec2::ZERO; 3],
+                albedo: Vec3::ZERO,
+                emissive: Vec3::ZERO,
+                renderer: NO_LIGHTMAP,
+                uv: [uv[a], uv[b], uv[c]],
+                texture: if textured { 0 } else { NO_TEXTURE },
+                emissive_texture: NO_TEXTURE,
+                colors: [Vec3::ONE; 3],
+                alpha_clip,
+            });
+        }
+        for (renderer, x) in [(0, -2.0), (1, 2.0)] {
+            let q = [
+                Vec3::new(x - 0.25, 0.0, 0.25),
+                Vec3::new(x + 0.25, 0.0, 0.25),
+                Vec3::new(x + 0.25, 0.0, -0.25),
+                Vec3::new(x - 0.25, 0.0, -0.25),
+            ];
+            for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+                out.push(BakeTriangle {
+                    positions: [q[a], q[b], q[c]],
+                    normals: [Vec3::Y; 3],
+                    uv2: [uv[a], uv[b], uv[c]],
+                    albedo: Vec3::splat(0.5),
+                    emissive: Vec3::ZERO,
+                    renderer,
+                    uv: [Vec2::ZERO; 3],
+                    texture: NO_TEXTURE,
+                    emissive_texture: NO_TEXTURE,
+                    colors: [Vec3::ONE; 3],
+                    alpha_clip: 0.0,
+                });
+            }
+        }
+        out
+    }
+
+    /// What [`cutout_roof`] is lit by, and how it is baked: under a white
+    /// sky of 1 and no light, what each receiver sees of the sky -- the
+    /// rays that bounce and gather; or under a black sky, a baked sun
+    /// straight down of 2, its direct light baked -- what the shadow rays
+    /// let through.
+    pub(crate) fn cutout_light(sun: bool) -> (Vec<BakeLight>, Sky, BakeSettings) {
+        let settings = BakeSettings {
+            bake_direct: sun,
+            ..striped_settings()
+        };
+        if !sun {
+            return (Vec::new(), Sky::Uniform(Vec3::ONE), settings);
+        }
+        let light = BakeLight::Directional {
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(2.0),
+            contribution: Contribution::Baked,
+        };
+        (vec![light], Sky::Uniform(Vec3::ZERO), settings)
     }
 
     /// The mean of every texel the renderer's rectangle covers.
@@ -641,6 +734,7 @@ mod tests {
             texture: crate::NO_TEXTURE,
             emissive_texture: crate::NO_TEXTURE,
             colors: [Vec3::ONE; 3],
+            alpha_clip: 0.0,
         };
         [tri(0, 1, 2), tri(0, 2, 3)]
     }
@@ -873,6 +967,62 @@ mod tests {
                 &striped_settings(),
             );
             assert_striped(mean_of(&out, 0), mean_of(&out, 1), glow);
+        }
+    }
+
+    /// A roof clipped by its texture's alpha lets light through where the
+    /// alpha is under the cutoff and nowhere else: the receiver under its
+    /// hole is lit, the one under its solid half is not -- by the sky, which
+    /// the gathering rays find, and by a sun, which only the shadow rays
+    /// see. Before, a ray stopped at a cutout whole: a fence or a leaf card
+    /// shadowed the lightmap under it as the solid quad it is drawn on.
+    ///
+    /// Each half is held against the same roof with no cutoff (premise: it
+    /// covers both receivers) and with a cutoff over an alpha of 1 -- an
+    /// untextured roof whose opacity is under its cutoff, all of which the
+    /// renderer discards: open over both. The solid half is the hard side:
+    /// a tracer that let every ray through a clipping triangle opens it too.
+    ///
+    /// Measured: sky 0.96 under the hole and 0.11 under the solid half
+    /// (0.08 both, uncut; 1.0 both, all hole); sun 2 / pi = 0.64 and 0
+    /// (0 both, uncut).
+    #[test]
+    fn a_cutout_roof_lets_light_through_its_holes_alone() {
+        use fixtures::*;
+        for sun in [false, true] {
+            let (lights, sky, settings) = cutout_light(sun);
+            let bake = |textured: bool, clip: f32| {
+                let tris = cutout_roof(textured, clip);
+                let out = CpuBaker.bake(
+                    &BakeInput {
+                        triangles: &tris,
+                        renderers: &[RendererInfo {
+                            resolution_scale: 1.0,
+                        }; 2],
+                        lights: &lights,
+                        sky: &sky,
+                        textures: &[holes()],
+                    },
+                    &settings,
+                );
+                (mean_of(&out, 0).x, mean_of(&out, 1).x)
+            };
+            let open = if sun { 0.6 } else { 0.8 };
+            let (under_hole, under_solid) = bake(true, 0.5);
+            assert!(
+                under_hole > open && under_solid < 0.2,
+                "sun {sun}: lit under the hole alone: {under_hole}, {under_solid}"
+            );
+            let (uncut, _) = bake(true, 0.0);
+            assert!(
+                uncut < 0.2,
+                "sun {sun}: premise: the roof covers the receiver without a cutoff: {uncut}"
+            );
+            let (left, right) = bake(false, 1.5);
+            assert!(
+                left > open && right > open,
+                "sun {sun}: an alpha of 1 under a cutoff of 1.5 is all hole: {left}, {right}"
+            );
         }
     }
 

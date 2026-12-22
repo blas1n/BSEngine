@@ -476,6 +476,7 @@ struct GiInstance {
     tri_base: u32,
     albedo: vec4<f32>,
     emissive: vec4<f32>,
+    clip: vec4<f32>,
 };
 
 // `trace.wgsl`'s instance hooks, over the moving entities. The ray goes into
@@ -496,6 +497,33 @@ fn instance_ray(i: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> InstanceRay {
         (inst.world_to_local * vec4<f32>(d, 0.0)).xyz,
         enters,
     );
+}
+
+// `trace.wgsl`'s any-hit hook: whether triangle `i` stops the ray, or the
+// ray passes through a hole in it. Its cutoff and albedo layer are the
+// triangle's own in the static tree, the instance's for a moving mesh (whose
+// triangles every entity drawing it shares, as its material is not); the
+// alpha the layer's at the hit, 1 without one -- the bake's `hit_passes`
+// and `bvh.rs`'s `Bvh::stops`, over this array. `o` and `d` are the ray in
+// the tree's space, as the walk met the triangle. Level 0, as the bake reads
+// it: a far leaf's alpha averaged with the gaps beside it would thin it to
+// nothing, as a coarse mip does to a clipped texture in a mesh shader.
+fn hit_passes(i: u32, instance: u32, o: vec3<f32>, d: vec3<f32>) -> bool {
+    var threshold = tris[i].albedo.w;
+    var layer = tris[i].uv2_texture.z;
+    if instance != NO_HIT {
+        threshold = instances[instance].clip.x;
+        layer = instances[instance].albedo.w;
+    }
+    if threshold <= 0.0 {
+        return true;
+    }
+    var alpha = 1.0;
+    if layer >= 0.0 {
+        alpha = textureSampleLevel(
+            gi_albedo, gi_albedo_sampler, tri_uv(i, o, d), i32(layer + 0.5), 0.0).a;
+    }
+    return alpha >= threshold;
 }
 
 // What a hit found: the world-space face normal (turned as `trace.rs` turns
@@ -998,6 +1026,11 @@ pub struct GiStatic {
     pub texture: Option<GiTexture>,
     /// Its emissive map, which a ray samples where it hits.
     pub emissive_map: Option<GiEmissiveMap>,
+    /// The alpha below which a ray passes through it, 0 for an opaque
+    /// renderer: [`bsengine_bake::BakeTriangle::alpha_clip`], tested on its
+    /// albedo layer's alpha where a ray meets it (`hit_passes`), 1 where it
+    /// has none.
+    pub alpha_clip: f32,
 }
 
 /// A renderer's emissive map, as the tracers sample it: a layer of the same
@@ -1127,6 +1160,9 @@ pub struct GiDynamic {
     pub texture: Option<GiTexture>,
     /// Its emissive map, as [`GiStatic::emissive_map`].
     pub emissive_map: Option<GiEmissiveMap>,
+    /// As [`GiStatic::alpha_clip`]: the instance's own, as its material is,
+    /// since its triangles are shared by every entity that draws the mesh.
+    pub alpha_clip: f32,
 }
 
 /// Most moving instances one update traces. Every ray tests each one's box,
@@ -1211,6 +1247,7 @@ pub fn world_triangles(
             emissive,
             renderer,
             colors: [0, 1, 2].map(|k| Vec3::from(v(k).color)),
+            alpha_clip: 0.0,
         });
     }
 }
@@ -1250,7 +1287,16 @@ fn signature(statics: &[GiStatic], layers: &[Layers], dynamic_meshes: &[u64]) ->
         for f in s.model.to_cols_array() {
             eat(f.to_bits());
         }
-        for f in s.albedo.to_array().into_iter().chain(s.emissive.to_array()) {
+        // The cutoff with the colours: it is in each triangle
+        // (`Tri::albedo.w`), so a material whose cutoff changes is a
+        // rebuild, as one whose colour changes is.
+        for f in s
+            .albedo
+            .to_array()
+            .into_iter()
+            .chain(s.emissive.to_array())
+            .chain([s.alpha_clip])
+        {
             eat(f.to_bits());
         }
     }
@@ -1310,9 +1356,11 @@ struct GpuInstance {
     tri_base: u32,
     albedo: [f32; 4],
     emissive: [f32; 4],
+    /// `x` the instance's [`GiDynamic::alpha_clip`]; the rest padding.
+    clip: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<GpuInstance>() == 176);
+const _: () = assert!(std::mem::size_of::<GpuInstance>() == 192);
 
 /// `model`'s image of the box `lo..hi`: the box around its eight corners.
 fn world_bounds(model: Mat4, lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
@@ -1390,6 +1438,7 @@ fn instances_with_sources(
                         .emissive
                         .extend(layer_value(layers[source].emissive))
                         .to_array(),
+                    clip: [d.alpha_clip, 0.0, 0.0, 0.0],
                 },
                 source,
             ))
@@ -1506,6 +1555,7 @@ struct GiInstance {
     tri_base: u32,
     albedo: vec4<f32>,
     emissive: vec4<f32>,
+    clip: vec4<f32>,
 };
 struct RefitParams {
     start: u32,
@@ -2228,6 +2278,7 @@ impl RealtimeGi {
                 for t in &mut triangles[first..] {
                     t.texture = layer.albedo;
                     t.emissive_texture = layer.emissive;
+                    t.alpha_clip = s.alpha_clip;
                 }
             }
         }
@@ -3346,6 +3397,7 @@ mod tests {
             emissive: Vec3::ZERO,
             texture: None,
             emissive_map: None,
+            alpha_clip: 0.0,
         }
     }
 

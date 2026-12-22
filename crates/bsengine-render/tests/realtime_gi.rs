@@ -484,3 +484,120 @@ fn screen_space_gi_attached_and_edited_by_reflection_reaches_the_trace() {
     app.update();
     assert_eq!(surface_of(&app).ssgi_trace_size(), (64, 64), "every pixel");
 }
+
+/// A material's cutoff reaches the realtime update's tracers, for a static
+/// renderer and a moving one: a black board between an emissive floor and
+/// the probes hides the floor from them, and the same board whose opacity
+/// is under its cutoff -- all of which the renderer discards -- hides
+/// nothing. No texture: its alpha is 1, under a cutoff of 0.5 over an
+/// opacity of 0.2, so the whole board clips. What this adds to the update's
+/// own tests is the conversion: the world's `Material` read into each row
+/// (`gi_scene`) and handed to `GiStatic` and `GiDynamic`
+/// (`feed_realtime_gi`).
+///
+/// Measured: 1.02 looking down past the clipped board, 0.003 at the board
+/// with no cutoff, static and moving alike.
+#[test]
+fn a_materials_cutoff_reaches_the_realtime_tracers() {
+    use bsengine_core::{LightProbeVolume, LightmapStatic, ProbeUpdate};
+    let down = |statik: bool, cutoff: f32| {
+        let mut app = new_app();
+        app.add_plugins(bsengine_asset::AssetPlugin);
+        app.add_plugins(WgpuRHIPlugin::windowed());
+        app.add_plugins(RenderPlugin);
+        let surface = bsengine_rhi_wgpu::surface::WgpuSurface::offscreen_for_testing(64, 64)
+            .expect("these tests need an adapter; a skip here would look like a pass");
+        app.insert_resource(GpuMeshRegistry::new(surface.device_arc()));
+        app.insert_resource(bsengine_rhi_wgpu::GpuTextureRegistry::new(
+            surface.device_arc(),
+            surface.queue_arc(),
+        ));
+        app.insert_resource(bsengine_rhi_wgpu::WgpuSurfaceResource(surface));
+        app.update();
+        let v = |x: f32, z: f32| Vertex {
+            position: [x, 0.0, z],
+            color: [1.0, 1.0, 1.0],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            uv2: [0.0, 0.0],
+            tangent: [0.0; 4],
+        };
+        let mesh_id = app.world_mut().resource_mut::<GpuMeshRegistry>().register(
+            &[v(-5.0, 5.0), v(5.0, 5.0), v(5.0, -5.0), v(-5.0, -5.0)],
+            &[0, 1, 2, 0, 2, 3],
+        );
+        app.world_mut().spawn((
+            Camera::default(),
+            Transform::from_position(Vec3::new(0.0, 3.0, 10.0)),
+        ));
+        // The floor is static in both runs: the board is what is either.
+        app.world_mut().spawn((
+            MeshRenderer { mesh_id },
+            LightmapStatic::default(),
+            Transform::default(),
+            Material {
+                emissive: Vec3::splat(1.0).into(),
+                ..Material::default()
+            },
+        ));
+        let board = app
+            .world_mut()
+            .spawn((
+                MeshRenderer { mesh_id },
+                Transform::from_position(Vec3::new(0.0, 1.0, 0.0)),
+                Material {
+                    base_color: Vec3::ZERO.into(),
+                    opacity: 0.2,
+                    alpha_cutoff: cutoff,
+                    ..Material::default()
+                },
+            ))
+            .id();
+        if statik {
+            app.world_mut()
+                .entity_mut(board)
+                .insert(LightmapStatic::default());
+        }
+        app.world_mut().spawn((
+            LightProbeVolume {
+                update: ProbeUpdate::Realtime,
+                resolution: [2, 2, 2],
+                half_extents: Vec3::splat(0.5).into(),
+                hysteresis: 0.0,
+                ..LightProbeVolume::default()
+            },
+            Transform::from_position(Vec3::new(0.0, 2.0, 0.0)),
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600); // see rhi tests/realtime_gi.rs `run`
+        while surface_of(&app).realtime_gi_updates() < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the realtime volume never updated"
+            );
+            app.update();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            surface_of(&app).realtime_gi_instances(),
+            u32::from(!statik),
+            "premise: the board is {} (static {statik})",
+            if statik {
+                "in the static tree"
+            } else {
+                "an instance"
+            }
+        );
+        let grid = surface_of(&app).read_probe_grid_for_testing();
+        let sh = bsengine_rhi_wgpu::sh::ShL2 {
+            coeffs: grid.coeffs[0].map(|c| Vec3::new(c[0], c[1], c[2])),
+        };
+        sh.eval_irradiance(Vec3::NEG_Y).x / std::f32::consts::PI
+    };
+    for statik in [true, false] {
+        let (clipped, solid) = (down(statik, 0.5), down(statik, 0.0));
+        assert!(
+            clipped > 0.6 && solid < 0.2,
+            "static {statik}: the floor past the clipped board alone: {clipped}, {solid}"
+        );
+    }
+}

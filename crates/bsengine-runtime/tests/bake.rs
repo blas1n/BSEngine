@@ -808,6 +808,64 @@ fn the_bake_reads_a_texture_where_each_ray_lands() {
     }
 }
 
+/// `--bake` lets light through a cutout's holes and nowhere else: a black
+/// roof 1 m over the floor, its texture's alpha 0 on its -x half (the
+/// plane's u runs along x) and its material clipping at 0.5, lets the sun
+/// and the sky onto the floor's -x half and shades its +x half; uncut, it
+/// shades both (premise). The whole chain: the material's cutoff into the
+/// row (`gi_scene`), the row into each triangle (`push_row`), the texture's
+/// alpha through the layer the bake reads back -- on both backends, which
+/// read it through different code.
+///
+/// Measured (cpu, gpu): -x 0.78, 0.77 and +x 0.05, 0.11; uncut -x 0.04,
+/// 0.02.
+#[test]
+fn the_bake_lets_light_through_a_cutouts_holes() {
+    let roof = |cutoff: f32| {
+        format!(
+            r#"EntityDescriptor(name: "Roof", primitive: Some(Plane), texture: Some("assets/holes.png"), transform: Some((position: (0.0, 1.0, 0.0), rotation: (1.0, 0.0, 0.0, 0.0), scale: (8.0, 1.0, 8.0))), components: [("bsengine_core::material::Material", "(base_color: (0.0, 0.0, 0.0), alpha_cutoff: {cutoff:?})"), ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)")]),"#
+        )
+    };
+    let floor = format!(
+        r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((scale: (8.0, 1.0, 8.0))), {STATIC}),"#
+    );
+    for cutoff in [0.5f32, 0.0] {
+        let probe = Probe::with_scene("Baked", &format!("{floor}\n    {}", roof(cutoff)));
+        halves_png(
+            &probe,
+            "assets/holes.png",
+            (64, 64),
+            [255, 255, 255, 0],
+            [255, 255, 255, 255],
+        );
+        for backend in ["cpu", "gpu"] {
+            let (out, _) = probe.bake_on(backend);
+            assert_baked(&out);
+            // The middle of each half of the floor, along v as well.
+            let half = |u: f32| {
+                [0.3f32, 0.5, 0.7]
+                    .map(|v| probe.lightmap_at("Floor", u, v)[0])
+                    .iter()
+                    .sum::<f32>()
+                    / 3.0
+            };
+            let (open, shaded) = (half(0.25), half(0.75));
+            if cutoff > 0.0 {
+                assert!(
+                    open > 0.4 && shaded < 0.25 * open,
+                    "{backend}: lit under the holes alone: {open}, {shaded}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            } else {
+                assert!(
+                    open < 0.2,
+                    "{backend}: premise: uncut, the roof shades the -x half too: {open}"
+                );
+            }
+        }
+    }
+}
+
 /// `--bake` reads what a lit custom shader emits where each ray lands, as
 /// bright as it is: a floor whose `surface` glows 3 red on its -x half and 3
 /// green on its +x half lights the board over each with its own half's

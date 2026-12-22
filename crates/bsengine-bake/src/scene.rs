@@ -14,7 +14,7 @@
 
 use crate::bvh::Bvh;
 use crate::sample::Rng;
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec4};
 use std::f32::consts::PI;
 
 /// One static triangle, with what the path tracer needs to shade it.
@@ -60,14 +60,26 @@ pub struct BakeTriangle {
     /// three, so a mesh painted with a gradient -- a wall red at its foot
     /// and white at its top -- bounced pink from all of it.
     pub colors: [Vec3; 3],
+    /// The alpha below which a ray passes through the triangle, 0 for an
+    /// opaque one: the material's `alpha_cutoff` over its `opacity`, so the
+    /// test is the mesh shader's `texture.a * opacity < cutoff` on the
+    /// texel of [`Self::texture`] alone (1 without one, so a triangle whose
+    /// opacity is under its cutoff lets every ray through, as the shader
+    /// discards all of it). Every tracer applies it where a ray meets the
+    /// triangle, the shadow rays included -- Unreal's any-hit shader for a
+    /// Masked material, Unity's lightmapper with an alpha-cutout material.
+    /// Before, a leaf card or a fence shadowed and bounced as the solid
+    /// quad it is drawn on.
+    pub alpha_clip: f32,
 }
 
 /// A texture a tracer reads where a ray lands ([`BakeTriangle::texture`],
 /// [`BakeTriangle::emissive_texture`]): sRGB RGBA8 texels, row by row --
 /// the realtime GI's layers as they are, read back -- sampled as its
-/// tracers sample them: bilinear, repeating, the alpha ignored, the
-/// texels decoded to linear before they are mixed (what the GPU's sRGB
-/// filtering does). At the top level only: a bake's paths average many
+/// tracers sample them: bilinear, repeating, the texels decoded to linear
+/// before they are mixed (what the GPU's sRGB filtering does). The alpha
+/// is read only where a triangle clips ([`BakeTriangle::alpha_clip`]), and
+/// is linear as it is stored, as an sRGB format leaves it. At the top level only: a bake's paths average many
 /// rays over a texel's footprint, which is the filtering the realtime
 /// tracers' ray cones stand in for with a frame's few.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,9 +94,31 @@ impl BakeTexture {
     /// The linear colour at `uv`, between the four texels nearest it, the
     /// texture repeating past `[0, 1]` either way.
     pub fn sample(&self, uv: Vec2) -> Vec3 {
+        self.filtered(uv, |t| {
+            Vec4::new(
+                srgb_to_linear(t[0]),
+                srgb_to_linear(t[1]),
+                srgb_to_linear(t[2]),
+                0.0,
+            )
+        })
+        .map_or(Vec3::ONE, |c| c.truncate())
+    }
+
+    /// The alpha at `uv`, filtered as [`Self::sample`] filters the colour:
+    /// what a clipping triangle tests ([`BakeTriangle::alpha_clip`]). 1 for
+    /// a texture with too few texels, which reads as white.
+    pub fn alpha(&self, uv: Vec2) -> f32 {
+        self.filtered(uv, |t| Vec4::splat(f32::from(t[3]) / 255.0))
+            .map_or(1.0, |c| c.w)
+    }
+
+    /// `decode`d texels mixed between the four nearest `uv`, the texture
+    /// repeating past `[0, 1]` either way; `None` when it has too few.
+    fn filtered(&self, uv: Vec2, decode: impl Fn([u8; 4]) -> Vec4) -> Option<Vec4> {
         let (w, h) = (self.width.max(1) as i64, self.height.max(1) as i64);
         if self.texels.len() < (w * h) as usize {
-            return Vec3::ONE;
+            return None;
         }
         // Texel centres at `(i + 0.5) / w`, as a GPU sampler puts them.
         let x = uv.x * w as f32 - 0.5;
@@ -93,16 +127,11 @@ impl BakeTexture {
         let (fx, fy) = (x - x0, y - y0);
         let (x0, y0) = (x0 as i64, y0 as i64);
         let at = |xi: i64, yi: i64| {
-            let t = self.texels[(yi.rem_euclid(h) * w + xi.rem_euclid(w)) as usize];
-            Vec3::new(
-                srgb_to_linear(t[0]),
-                srgb_to_linear(t[1]),
-                srgb_to_linear(t[2]),
-            )
+            decode(self.texels[(yi.rem_euclid(h) * w + xi.rem_euclid(w)) as usize])
         };
         let top = at(x0, y0).lerp(at(x0 + 1, y0), fx);
         let bottom = at(x0, y0 + 1).lerp(at(x0 + 1, y0 + 1), fx);
-        top.lerp(bottom, fy)
+        Some(top.lerp(bottom, fy))
     }
 }
 

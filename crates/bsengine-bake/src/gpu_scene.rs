@@ -64,7 +64,9 @@ pub struct GpuTri {
     p2: [f32; 4],
     n: [f32; 4],
     /// The first corner's albedo: the material's times its vertex colour
-    /// ([`BakeTriangle::colors`]); `albedo1` and `albedo2` the others'.
+    /// ([`BakeTriangle::colors`]); `albedo1` and `albedo2` the others'. In
+    /// `w`, [`BakeTriangle::alpha_clip`], which `hit_passes` reads: a slot
+    /// that was zero, so the layout every copy of it matches is unchanged.
     albedo: [f32; 4],
     emissive: [f32; 4],
     /// The first two corners' `uv`.
@@ -203,7 +205,7 @@ impl GpuGeometry {
                     p1: v4(b),
                     p2: v4(c),
                     n: v4(n),
-                    albedo: v4(t.albedo * t.colors[0]),
+                    albedo: (t.albedo * t.colors[0]).extend(t.alpha_clip).to_array(),
                     emissive: v4(t.emissive),
                     uv01: [t.uv[0].x, t.uv[0].y, t.uv[1].x, t.uv[1].y],
                     uv2_texture: [

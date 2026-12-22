@@ -347,6 +347,7 @@ impl GiScene {
                 texture, factor,
             )),
             emissive_map: None,
+            alpha_clip: 0.0,
         });
     }
 
@@ -360,6 +361,7 @@ impl GiScene {
             emissive,
             texture: None,
             emissive_map: None,
+            alpha_clip: 0.0,
         });
     }
 
@@ -382,6 +384,7 @@ impl GiScene {
                 emissive,
                 texture: None,
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
         self.dynamics.len() - 1
     }
@@ -404,6 +407,7 @@ impl GiScene {
                 emissive,
                 texture: None,
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
         mesh_id
     }
@@ -432,6 +436,7 @@ impl GiScene {
                 emissive,
                 texture: None,
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
         mesh_id
     }
@@ -1368,6 +1373,7 @@ fn a_floors_vertex_colour_is_the_colour_it_bounces() {
                 emissive: Vec3::ZERO,
                 texture: None,
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
         }
         let input = s.input(floor_volume(), 0.0, 1 << 20);
@@ -1441,6 +1447,7 @@ fn a_painted_floor_bounces_its_vertex_colours_where_each_ray_lands() {
                 emissive: Vec3::ZERO,
                 texture: None,
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
         }
         // Probes 0 and 1: the volume's first row, at x = -6 and x = +6.
@@ -1490,6 +1497,7 @@ fn renderers_sharing_a_mesh_share_its_tree_and_keep_their_materials() {
         emissive: Vec3::splat(1.0),
         texture: None,
         emissive_map: None,
+        alpha_clip: 0.0,
     });
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 3);
@@ -2399,6 +2407,7 @@ fn furnace_room_triangles() -> Vec<bsengine_bake::BakeTriangle> {
                 texture: bsengine_bake::NO_TEXTURE,
                 emissive_texture: bsengine_bake::NO_TEXTURE,
                 colors: [glam::Vec3::ONE; 3],
+                alpha_clip: 0.0,
             });
         }
     }
@@ -3295,6 +3304,10 @@ enum Behind {
     /// many texels on a side. Two metres tall so the sliver it is in the
     /// mirror is eight pixels of panel and not three (it was 1 m square).
     Slanted(u32),
+    /// Glowing red, as [`Behind::Red`], with a black panel 0.2 m in front
+    /// of it clipped at this cutoff by its alpha (`alpha_halves_texture`):
+    /// open where x < 0, solid where x > 0.
+    Cutout(f32),
 }
 
 /// A closed room whose back wall is a mirror -- white metal, nearly smooth --
@@ -3365,6 +3378,19 @@ impl MirrorRoom {
             if let (3, Behind::Checker(cell)) = (i, behind) {
                 let texture = checker_texture(&mut s, cell, [255, 0, 0], [0, 255, 0]);
                 s.add_textured(quad_corners(min, u, v), grey, texture, Vec3::splat(0.3));
+                continue;
+            }
+            if let (3, Behind::Cutout(clip)) = (i, behind) {
+                s.add(quad_corners(min, u, v), grey, Vec3::new(2.0, 0.0, 0.0));
+                // `u` runs along -x from x = 3, as the wall's: the texture's
+                // right half (u > 0.5, alpha 0) is the panel's x < 0.
+                let texture = alpha_halves_texture(&mut s, 255, 0);
+                s.add_cutout(
+                    quad_corners(min + Vec3::new(0.0, 0.0, -0.2), u, v),
+                    texture,
+                    clip,
+                    false,
+                );
                 continue;
             }
             let emissive = match (i, behind) {
@@ -4138,6 +4164,23 @@ fn halves_texture(s: &mut GiScene, left: [u8; 3], right: [u8; 3]) -> u64 {
     )
 }
 
+/// A 64 x 64 white sRGB texture whose alpha is `left` where u < 0.5 and
+/// `right` past it: a cutout with a hole in one half.
+fn alpha_halves_texture(s: &mut GiScene, left: u8, right: u8) -> u64 {
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| [255, 255, 255, if i % 64 < 32 { left } else { right }])
+        .collect();
+    s.scene.textures.load_with(
+        64,
+        64,
+        &rgba,
+        bsengine_core::TextureImportSettings {
+            srgb: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// A 256 x 256 sRGB texture -- a layer's size, so the layer holds every
 /// texel as it is -- of `a` and `b` squares `cell` texels on a side.
 fn checker_texture(s: &mut GiScene, cell: u32, a: [u8; 3], b: [u8; 3]) -> u64 {
@@ -4191,7 +4234,29 @@ impl GiScene {
                     texture, factor,
                 )),
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
+    }
+
+    /// A black quad clipped at `alpha_clip` by `texture`'s alpha: static,
+    /// or moving -- built 50 units off along -x and placed back by its
+    /// model, so its alpha is found only through the ray in the mesh's own
+    /// space, and its cutoff only on the instance.
+    fn add_cutout(&mut self, corners: [Vec3; 4], texture: u64, alpha_clip: f32, moving: bool) {
+        if moving {
+            let off = Vec3::new(-50.0, 0.0, 0.0);
+            self.add_dynamic_textured(
+                corners.map(|p| p + off),
+                Mat4::from_translation(-off),
+                Vec3::ZERO,
+                texture,
+                Vec3::ZERO,
+            );
+            self.dynamics.last_mut().unwrap().alpha_clip = alpha_clip;
+        } else {
+            self.add_textured(corners, Vec3::ZERO, texture, Vec3::ZERO);
+            self.statics.last_mut().unwrap().alpha_clip = alpha_clip;
+        }
     }
 
     /// The floor tests' sun straight down, `sun` bright, under a sky of `sky`.
@@ -4360,6 +4425,104 @@ fn a_texture_with_no_layer_bounces_the_renderers_mean() {
     );
 }
 
+/// A ceiling clipped by its texture's alpha lets the sun and the sky through
+/// its holes and nowhere else. A black ceiling 3 m up, open over x < 0 and
+/// solid over x > 0, above a grey floor under a sun straight down: the
+/// floor is sunlit under the hole -- a shadow ray from it passed the ceiling
+/// -- and the low probe there sees it so looking down; the high probe under
+/// the hole sees the sky looking up. Under the solid half, the shade and the
+/// black. Before, a ray stopped at a cutout whole: the probes under a fence
+/// or a canopy of leaf cards saw a solid roof.
+///
+/// Static, and moving: the ceiling built 50 units off and placed back, so
+/// its alpha is read through the ray in the mesh's own space and its cutoff
+/// is the instance's -- a moving mesh's triangles are every entity's that
+/// draws it. Each against the same ceiling uncut (premise: it covers the
+/// hole's side too). The solid half is the hard side: a tracer letting every
+/// ray through a clipping triangle lights it as well.
+///
+/// Measured, static and moving alike: down 0.52 under the hole and 0.07
+/// under the solid half (the sunlit floor beside it, seen aslant), up 0.19
+/// and 0.01; uncut, 0.003 and 0.001.
+#[test]
+fn a_cutout_ceiling_lets_the_sun_and_sky_through_its_holes() {
+    for moving in [false, true] {
+        let run = |clip: f32| {
+            let mut s = GiScene::sun_overhead(3.0, 0.2);
+            s.add(floor_quad(), Vec3::splat(0.5), Vec3::ZERO);
+            let texture = alpha_halves_texture(&mut s, 0, 255);
+            // Facing down; `u` along +x from x = -50, so the hole (u < 0.5)
+            // is over x < 0.
+            let ceiling = quad_corners(
+                Vec3::new(-50.0, 3.0, -50.0),
+                Vec3::X * 100.0,
+                Vec3::Z * 100.0,
+            );
+            s.add_cutout(ceiling, texture, clip, moving);
+            let input = s.input(floor_volume(), 0.0, 1 << 20);
+            s.run(&input, 6);
+            assert_eq!(
+                s.scene.surface.gi_albedo_stats().live,
+                1,
+                "premise: the ceiling's texture has a layer"
+            );
+            // Probes 0 and 1 at y = 0.5, 2 and 3 at y = 2.5; x = -1 then +1.
+            (
+                [
+                    s.irradiance(0, Vec3::NEG_Y).x,
+                    s.irradiance(1, Vec3::NEG_Y).x,
+                ],
+                [s.irradiance(2, Vec3::Y).x, s.irradiance(3, Vec3::Y).x],
+            )
+        };
+        let (down, up) = run(0.5);
+        assert!(
+            down[0] > 0.35 && down[1] < 0.15,
+            "moving {moving}: the floor sunlit under the hole alone: {down:?}"
+        );
+        assert!(
+            up[0] > 0.12 && up[1] < 0.05,
+            "moving {moving}: the sky through the hole alone: {up:?}"
+        );
+        let (down, up) = run(0.0);
+        assert!(
+            down[0] < 0.1 && up[0] < 0.05,
+            "moving {moving}: premise: uncut, the ceiling covers the hole's side: {down:?}, {up:?}"
+        );
+    }
+}
+
+/// A static renderer whose cutoff changes -- an artist dragging the
+/// material's threshold -- is traced with the cutoff it has now: the cutoff
+/// is in each static triangle (`Tri::albedo.w`), built once, so a change
+/// has to rebuild the tree as a colour's does (`signature`). The ceiling of
+/// the test above, uncut first and then clipping at 0.5 with nothing else
+/// changed: the floor under the hole is sunlit after.
+#[test]
+fn a_static_cutoff_that_changes_is_traced_as_it_is_now() {
+    let mut s = GiScene::sun_overhead(3.0, 0.2);
+    s.add(floor_quad(), Vec3::splat(0.5), Vec3::ZERO);
+    let texture = alpha_halves_texture(&mut s, 0, 255);
+    let ceiling = quad_corners(
+        Vec3::new(-50.0, 3.0, -50.0),
+        Vec3::X * 100.0,
+        Vec3::Z * 100.0,
+    );
+    s.add_cutout(ceiling, texture, 0.0, false);
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let before = s.irradiance(0, Vec3::NEG_Y).x;
+    assert!(
+        before < 0.1,
+        "premise: uncut, the floor is shaded: {before}"
+    );
+    s.statics.last_mut().unwrap().alpha_clip = 0.5;
+    let input = s.input(floor_volume(), 0.0, 1 << 20);
+    s.run(&input, 6);
+    let after = s.irradiance(0, Vec3::NEG_Y).x;
+    assert!(after > 0.35, "the new cutoff opens the hole: {after}");
+}
+
 /// Two renderers with one texture share one layer, drawn once; the texture
 /// reloaded (a new generation) is drawn again and its new colour is what
 /// the probes then see; and a texture nothing names any more gives its
@@ -4414,6 +4577,35 @@ fn a_layer_is_shared_redrawn_when_its_texture_changes_and_freed() {
         s.scene.surface.gi_albedo_stats().live,
         0,
         "the layer is freed"
+    );
+}
+
+/// The mirror shows the wall behind the camera through the holes of a
+/// cutout panel in front of it, and the panel where it is solid: the wall
+/// glows red, the panel is black and open where x < 0, which the mirror --
+/// facing the camera square on -- shows on the left of the frame. Uncut,
+/// the panel hides the wall on both sides (premise: it covers the left
+/// too). The right is the hard side: reflections letting every ray through
+/// a clipping panel show red there as well.
+///
+/// Measured: `[246, 10, 36]` on the left, `[0, 0, 0]` on the right; uncut,
+/// `[0, 0, 0]` on the left.
+#[test]
+fn a_mirror_reflects_the_wall_through_a_cutouts_holes() {
+    let red = |clip: f32| {
+        let mut room = MirrorRoom::new(Behind::Cutout(clip), false, false);
+        room.centre(Some(bsengine_core::RayTracedReflections::default()), false);
+        (room.s.pixel(32 - 10, 32), room.s.pixel(32 + 10, 32))
+    };
+    let (left, right) = red(0.5);
+    assert!(
+        left[0] > 100 && right[0] < 30,
+        "the wall's red through the hole alone: {left:?}, {right:?}"
+    );
+    let (uncut, _) = red(0.0);
+    assert!(
+        uncut[0] < 30,
+        "premise: uncut, the panel hides the wall: {uncut:?}"
     );
 }
 
@@ -4691,6 +4883,7 @@ impl GiScene {
                     albedo: Vec3::ONE,
                 }),
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
     }
 }
@@ -4952,6 +5145,7 @@ impl GiScene {
                     emissive: mean,
                     texture: None,
                     emissive_map,
+                    alpha_clip: 0.0,
                 });
         } else {
             assert_eq!(model, Mat4::IDENTITY, "a static quad is built in place");
@@ -4962,6 +5156,7 @@ impl GiScene {
                 emissive: mean,
                 texture: None,
                 emissive_map,
+                alpha_clip: 0.0,
             });
         }
     }
@@ -5104,6 +5299,7 @@ fn a_texture_that_is_albedo_and_emissive_map_is_one_layer() {
             id: white,
             emissive: Vec3::ONE,
         }),
+        alpha_clip: 0.0,
     });
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 3);
@@ -5217,6 +5413,7 @@ impl GiScene {
                     emissive: Vec3::ZERO,
                     texture: Some(texture),
                     emissive_map: None,
+                    alpha_clip: 0.0,
                 });
         } else {
             self.statics.push(bsengine_rhi_wgpu::realtime_gi::GiStatic {
@@ -5226,6 +5423,7 @@ impl GiScene {
                 emissive: Vec3::ZERO,
                 texture: Some(texture),
                 emissive_map: None,
+                alpha_clip: 0.0,
             });
         }
     }
@@ -5366,6 +5564,7 @@ fn a_lit_layer_leaves_the_vertex_colour_to_the_tracer() {
         emissive: Vec3::ZERO,
         texture: Some(lit_texture(path, 1, None, Vec3::ONE)),
         emissive_map: None,
+        alpha_clip: 0.0,
     });
     let input = s.input(floor_volume(), 0.0, 1 << 20);
     s.run(&input, 6);

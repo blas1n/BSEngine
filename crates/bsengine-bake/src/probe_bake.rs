@@ -78,13 +78,7 @@ pub fn bake_probes(
     layout: BrickLayout,
     settings: &ProbeBakeSettings,
 ) -> BakedProbes {
-    let bvh = crate::bvh::Bvh::build(
-        &input
-            .triangles
-            .iter()
-            .map(|t| t.positions)
-            .collect::<Vec<_>>(),
-    );
+    let bvh = crate::bvh::Bvh::of_scene(input.triangles, input.textures);
     let world = World {
         bvh: &bvh,
         triangles: input.triangles,
@@ -561,6 +555,7 @@ mod tests {
                     texture: crate::NO_TEXTURE,
                     emissive_texture: crate::NO_TEXTURE,
                     colors: [Vec3::ONE; 3],
+                    alpha_clip: 0.0,
                 });
             }
         }
@@ -881,6 +876,7 @@ mod tests {
                     texture: crate::NO_TEXTURE,
                     emissive_texture: crate::NO_TEXTURE,
                     colors: [Vec3::ONE; 3],
+                    alpha_clip: 0.0,
                 })
                 .to_vec()
         };
@@ -1055,6 +1051,82 @@ mod tests {
         assert!(
             right.x > 1.0 && right.y < right.x / 8.0,
             "over the red half: {right}"
+        );
+    }
+
+    /// A baked probe sees through a cutout where a lightmap texel does:
+    /// under the roof clipped by its texture's alpha (`crate::fixtures`), the
+    /// probe under the hole sees the white sky looking up and the probe
+    /// under the solid half the black roof -- which, uncut, both see.
+    ///
+    /// Measured: 0.98 under the hole, 0.05 under the solid half; 0.04 under
+    /// the hole uncut.
+    #[test]
+    fn a_baked_probe_sees_the_sky_through_a_cutout() {
+        use crate::fixtures::*;
+        let up = |clip: f32| {
+            let tris = cutout_roof(true, clip);
+            let layout = BrickLayout::build(
+                &BrickSettings {
+                    origin: Vec3::new(-3.0, 0.1, -1.0),
+                    extent: Vec3::new(6.0, 0.6, 2.0),
+                    min_spacing: 1.0,
+                    max_spacing: 1.0,
+                    max_probes: 4096,
+                    max_bricks: 512,
+                },
+                &tris.iter().map(|t| t.positions).collect::<Vec<_>>(),
+            );
+            let baked = bake_probes(
+                &BakeInput {
+                    triangles: &tris,
+                    renderers: &[RendererInfo {
+                        resolution_scale: 1.0,
+                    }; 2],
+                    lights: &[],
+                    sky: &Sky::Uniform(Vec3::ONE),
+                    textures: &[holes()],
+                },
+                layout.clone(),
+                &ProbeBakeSettings {
+                    rays: 256,
+                    bounces: 1,
+                    seed: 1,
+                    relocation: false,
+                },
+            );
+            let seen = |at: Vec3| {
+                let (i, probe) = layout
+                    .probes
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| {
+                        (a.1.position - at)
+                            .length()
+                            .total_cmp(&(b.1.position - at).length())
+                    })
+                    .expect("premise: the volume has probes");
+                assert!(
+                    (probe.position - at).length() < 0.8,
+                    "premise: a probe near {at}, not {}",
+                    probe.position
+                );
+                irradiance(&baked.probes[i].sh, Vec3::Y).x / std::f32::consts::PI
+            };
+            (
+                seen(Vec3::new(-2.0, 0.5, 0.0)),
+                seen(Vec3::new(2.0, 0.5, 0.0)),
+            )
+        };
+        let (hole, solid) = up(0.5);
+        assert!(
+            hole > 0.8 && solid < 0.25,
+            "the sky under the hole alone: {hole}, {solid}"
+        );
+        let (uncut, _) = up(0.0);
+        assert!(
+            uncut < 0.25,
+            "premise: the roof covers the probe without a cutoff: {uncut}"
         );
     }
 }

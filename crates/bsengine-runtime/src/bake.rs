@@ -531,9 +531,14 @@ fn push_row(
         renderer,
         out,
     );
+    // The cutoff whether or not the layer came back: without one the
+    // alpha is 1, so only a surface whose opacity is under its cutoff --
+    // which the renderer draws nothing of -- lets light through, as the
+    // realtime GI treats a texture past its layers.
     for t in &mut out[start..] {
         t.texture = texture;
         t.emissive_texture = emissive_texture;
+        t.alpha_clip = row.alpha_clip;
     }
 }
 

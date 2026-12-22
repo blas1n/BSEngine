@@ -7,7 +7,8 @@
 //   var<storage, read> tris: array<Tri>;
 //   var<uniform> scene: Scene;          (light.wgsl; `node_count` is read here)
 //
-// and two functions, `instance_count` and `instance_ray` (see `traverse`).
+// and three functions, `instance_count` and `instance_ray` (see `traverse`)
+// and `hit_passes` (see `traverse_tree`).
 
 struct Node {
     lo: vec3<f32>,
@@ -16,7 +17,9 @@ struct Node {
     count: u32,
 };
 // Corners, the shading normal (already turned to face the side the vertex
-// normals face, as `trace.rs` turns it), albedo and emissive; the corners'
+// normals face, as `trace.rs` turns it), albedo (its `w` the alpha below
+// which a ray passes through, 0 for none: `BakeTriangle::alpha_clip`) and
+// emissive; the corners'
 // texture coordinates (`uv01.xy`, `uv01.zw`, `uv2_texture.xy`) and which
 // albedo texture they read (`uv2_texture.z`, -1 for none) and which
 // emissive map (`uv2_texture.w`, likewise), for a consumer that samples them
@@ -81,6 +84,26 @@ fn tri_hit(i: u32, o: vec3<f32>, d: vec3<f32>) -> f32 {
     return select(-1.0, dist, dist > 1e-6);
 }
 
+// The texture coordinates where the ray `o + t d` crosses triangle `i`
+// (`uv01`, `uv2_texture.xy` mixed by Moller-Trumbore's weights), for a
+// consumer's `hit_passes` to read the triangle's alpha at. `o` and `d` in
+// the triangle's own space: an instance's, for a moving mesh.
+fn tri_uv(i: u32, o: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
+    let p0 = tris[i].p0.xyz;
+    let e1 = tris[i].p1.xyz - p0;
+    let e2 = tris[i].p2.xyz - p0;
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    var b = vec2<f32>(0.0);
+    if abs(det) >= 1e-12 {
+        let inv = 1.0 / det;
+        let s = o - p0;
+        b = vec2<f32>(dot(s, p) * inv, dot(d, cross(s, e1)) * inv);
+    }
+    return tris[i].uv01.xy * (1.0 - b.x - b.y) + tris[i].uv01.zw * b.x
+        + tris[i].uv2_texture.xy * b.y;
+}
+
 // `instance` is NO_HIT for the scene's own tree, and otherwise the consumer's
 // instance the triangle was found through (`trace_instances`).
 struct Hit {
@@ -94,6 +117,15 @@ struct Hit {
 // appended after it. A tree's node and triangle indices are its own, so the
 // same flat layout serves at any offset. `best` is the nearest hit so far,
 // which the tree must beat.
+//
+// A hit nearer than `best` is then the consumer's to keep or pass through:
+// `hit_passes(i, instance, o, d)` is false where the triangle is a hole --
+// its alpha under its cutoff (`Tri::albedo.w`, or a moving mesh's own) --
+// and the walk goes on past it, as Unreal's any-hit shader ignores a
+// Masked material's clipped hit. Each consumer reads the alpha from its
+// own textures (the bake's `textures`, the realtime GI's `gi_albedo`),
+// which this file does not declare. Asked only of a nearer hit: the
+// texture read is the cost, and an opaque triangle answers from `w` alone.
 fn traverse_tree(
     root: u32,
     tri_base: u32,
@@ -121,7 +153,7 @@ fn traverse_tree(
         if node.count > 0u {
             for (var k = node.start; k < node.start + node.count; k++) {
                 let t = tri_hit(tri_base + k, o, d);
-                if t > 0.0 && t < best.t {
+                if t > 0.0 && t < best.t && hit_passes(tri_base + k, instance, o, d) {
                     best = Hit(t, tri_base + k, instance);
                     if stop_at_first {
                         return best;

@@ -582,6 +582,7 @@ mod tests {
             texture: crate::NO_TEXTURE,
             emissive_texture: crate::NO_TEXTURE,
             colors: [Vec3::ONE; 3],
+            alpha_clip: 0.0,
         };
         [tri(0, 1, 2), tri(0, 2, 3)]
     }
@@ -1395,7 +1396,10 @@ mod tests {
         rays: &[[[f32; 4]; 2]],
         checks: wgpu::ShaderRuntimeChecks,
     ) -> Vec<[f32; 4]> {
+        // Every triangle stops a ray: a consumer with no textures has no
+        // alpha to clip by, and this one's scene clips nothing.
         const PROBE_WGSL: &str = r#"
+fn hit_passes(i: u32, instance: u32, o: vec3<f32>, d: vec3<f32>) -> bool { return true; }
 struct Ray { o: vec4<f32>, d: vec4<f32> };
 @group(0) @binding(0) var<storage, read> nodes: array<Node>;
 @group(0) @binding(1) var<storage, read> tris: array<Tri>;
@@ -1654,6 +1658,60 @@ fn cs_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
                 );
             }
         }
+    }
+
+    /// The GPU lets a ray through a cutout where the CPU does: under the
+    /// roof clipped by its texture's alpha (`crate::fixtures::cutout_roof`),
+    /// the same light under its hole and under its solid half, for the
+    /// sky's gathering rays and the sun's shadow rays -- and the solid half
+    /// solid, which a GPU letting every ray through would not keep.
+    #[test]
+    fn the_gpu_lets_rays_through_a_cutout_as_the_cpu_does() {
+        use crate::fixtures::*;
+        for sun in [false, true] {
+            let (lights, sky, settings) = cutout_light(sun);
+            let tris = cutout_roof(true, 0.5);
+            let textures = [holes()];
+            let input = BakeInput {
+                triangles: &tris,
+                renderers: &renderers(2),
+                lights: &lights,
+                sky: &sky,
+                textures: &textures,
+            };
+            let gpu = baker().bake(&input, &settings);
+            let cpu = CpuBaker.bake(&input, &settings);
+            let (hole, solid) = (mean_of(&gpu, 0), mean_of(&gpu, 1));
+            assert!(
+                hole.x > 0.6 && solid.x < 0.2,
+                "sun {sun}: lit under the hole alone: {hole}, {solid}"
+            );
+            for (g, c) in [(hole, mean_of(&cpu, 0)), (solid, mean_of(&cpu, 1))] {
+                assert!(
+                    (g - c).length() < 0.03 * c.length().max(0.1),
+                    "sun {sun}: gpu {g} vs cpu {c}"
+                );
+            }
+        }
+        // An untextured roof is alpha 1: under a cutoff of 1.5 (its opacity
+        // under its cutoff) it is all hole, on the GPU as on the CPU.
+        let (lights, sky, settings) = cutout_light(false);
+        let tris = cutout_roof(false, 1.5);
+        let gpu = baker().bake(
+            &BakeInput {
+                triangles: &tris,
+                renderers: &renderers(2),
+                lights: &lights,
+                sky: &sky,
+                textures: &[holes()],
+            },
+            &settings,
+        );
+        let (left, right) = (mean_of(&gpu, 0).x, mean_of(&gpu, 1).x);
+        assert!(
+            left > 0.8 && right > 0.8,
+            "an alpha of 1 under a cutoff of 1.5 is all hole: {left}, {right}"
+        );
     }
 
     /// The GPU mixes a hit's vertex colours as the CPU does: the same

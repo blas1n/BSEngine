@@ -51,6 +51,9 @@ pub struct StaticRow {
     /// `GpuTextureRegistry` -- and the emission it is multiplied by
     /// ([`emissive_map`]).
     pub emissive_map: Option<(u64, Vec3)>,
+    /// The alpha below which a ray passes through it, 0 for none
+    /// ([`alpha_clip`]).
+    pub alpha_clip: f32,
 }
 
 /// What GI bounces light off an entity with, `(albedo, emissive)`.
@@ -191,6 +194,27 @@ fn emissive_map(
     Some((cache?.id_for(&m.emissive_map)?, *m.emissive))
 }
 
+/// The alpha a ray needs to find where it meets the renderer to stop there
+/// ([`bsengine_bake::BakeTriangle::alpha_clip`]): the material's
+/// `alpha_cutoff` over its `opacity`, so a tracer tests the texture's alpha
+/// alone and gets the mesh shader's `texture.a * opacity < cutoff`. 0 for no
+/// cutoff, and for no opacity a threshold no alpha reaches -- the shader
+/// discards all of it. Before, the tracers stopped at a cutout whole: a
+/// fence shadowed its whole panel in a lightmap and the probes behind it.
+///
+/// 0 for a terrain chunk, which has no cutoff, and for a lit custom shader:
+/// its alpha is its `surface`'s, which its albedo layer does not hold yet,
+/// and the texture's alpha would clip it where the shader does not.
+fn alpha_clip(mat: Option<&Material>, splat: Option<&TerrainSplat>, lit: bool) -> f32 {
+    let Some(m) = mat.filter(|m| splat.is_none() && !lit && m.alpha_cutoff > 0.0) else {
+        return 0.0;
+    };
+    if m.opacity <= 0.0 {
+        return f32::MAX;
+    }
+    m.alpha_cutoff / m.opacity
+}
+
 /// Every [`LightmapStatic`] entity with a mesh, in entity order.
 pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
     let mut q = world.query::<(
@@ -210,6 +234,7 @@ pub fn static_rows(world: &mut World) -> Vec<StaticRow> {
             let (albedo, emissive) = surface_of(mat, splat, cache);
             let lit = lit_surface(entity, shader, mat, surface, cache);
             StaticRow {
+                alpha_clip: alpha_clip(mat, splat, lit.is_some()),
                 texture: albedo_texture(mat, splat, lit),
                 emissive_map: emissive_map(mat, splat, cache),
                 entity,
@@ -255,6 +280,7 @@ pub fn terrain_rows(world: &mut World) -> Vec<StaticRow> {
             StaticRow {
                 texture: albedo_texture(None, Some(splat), None),
                 emissive_map: None,
+                alpha_clip: 0.0,
                 entity,
                 mesh_id: mesh.mesh_id,
                 model: gt.map(|g| g.to_matrix()).unwrap_or_else(|| t.to_matrix()),
@@ -281,6 +307,8 @@ pub struct DynamicRow {
     pub texture: Option<(GiAlbedoSource, Vec3)>,
     /// As [`StaticRow::emissive_map`].
     pub emissive_map: Option<(u64, Vec3)>,
+    /// As [`StaticRow::alpha_clip`].
+    pub alpha_clip: f32,
 }
 
 /// Every other renderer realtime GI traces, in entity order: each one with a
@@ -309,6 +337,7 @@ pub fn dynamic_rows(world: &mut World) -> Vec<DynamicRow> {
             let (albedo, emissive) = surface_of(mat, splat, cache);
             let lit = lit_surface(entity, shader, mat, surface, cache);
             DynamicRow {
+                alpha_clip: alpha_clip(mat, splat, lit.is_some()),
                 texture: albedo_texture(mat, splat, lit),
                 emissive_map: emissive_map(mat, splat, cache),
                 mesh_id: mesh.mesh_id,
@@ -707,6 +736,73 @@ mod tests {
                 "static: {statik}"
             );
             for e in [a, b, c, d] {
+                world.despawn(e);
+            }
+        }
+    }
+
+    /// A row's cutoff is the material's over its opacity, so a tracer tests
+    /// the texture's alpha alone against what the mesh shader tests
+    /// `texture.a * opacity` against; none without a cutoff, none for a
+    /// terrain chunk (the terrain draws no `Material`), and for no opacity
+    /// a threshold no alpha reaches. Static and moving rows alike.
+    #[test]
+    fn a_rows_alpha_clip_is_its_cutoff_over_its_opacity() {
+        let mut world = World::new();
+        let cut = |cutoff: f32, opacity: f32| Material {
+            texture_id: Some(5),
+            alpha_cutoff: cutoff,
+            opacity,
+            ..Default::default()
+        };
+        let splat = TerrainSplat {
+            weight_texture_id: 1,
+            layer_texture_ids: [2; 4],
+            layer_normal_texture_ids: [None; 4],
+            layer_orm_texture_ids: [None; 4],
+            mean_weights: [0.25; 4],
+        };
+        for statik in [true, false] {
+            let cases = [
+                (cut(0.5, 0.8), false, 0.625),
+                (cut(0.0, 0.8), false, 0.0),
+                (cut(0.5, 0.0), false, f32::MAX),
+                (cut(0.5, 1.0), true, 0.0),
+            ];
+            let mut spawned = Vec::new();
+            for (i, (mat, terrain, want)) in cases.into_iter().enumerate() {
+                let mut e = world.spawn((
+                    crate::MeshRenderer {
+                        mesh_id: i as u64 + 1,
+                    },
+                    Transform::default(),
+                    mat,
+                ));
+                if statik {
+                    e.insert(LightmapStatic::default());
+                }
+                if terrain {
+                    e.insert(splat);
+                }
+                spawned.push((e.id(), want));
+            }
+            let clips: Vec<(u64, f32)> = if statik {
+                static_rows(&mut world)
+                    .into_iter()
+                    .map(|r| (r.mesh_id, r.alpha_clip))
+                    .collect()
+            } else {
+                dynamic_rows(&mut world)
+                    .into_iter()
+                    .map(|r| (r.mesh_id, r.alpha_clip))
+                    .collect()
+            };
+            assert_eq!(clips.len(), 4, "static {statik}: a row each");
+            for (i, (_, want)) in spawned.iter().enumerate() {
+                let got = clips.iter().find(|(m, _)| *m == i as u64 + 1).unwrap().1;
+                assert_eq!(got, *want, "static {statik}: case {i}");
+            }
+            for (e, _) in spawned {
                 world.despawn(e);
             }
         }

@@ -866,6 +866,47 @@ fn the_bake_lets_light_through_a_cutouts_holes() {
     }
 }
 
+/// `--bake` lets light through the holes a lit custom shader cuts: the roof of
+/// the test above with no texture, its `surface`'s alpha 0 over its -x half,
+/// its material clipping at 0.5 -- and at an opacity of 0.4, which the shader
+/// leaves out of its alpha, so a cutoff taken over the opacity (1.25) would
+/// open the solid half too. On both backends.
+#[test]
+fn the_bake_lets_light_through_a_lit_shaders_holes() {
+    let roof = r#"EntityDescriptor(name: "Roof", primitive: Some(Plane), transform: Some((position: (0.0, 1.0, 0.0), rotation: (1.0, 0.0, 0.0, 0.0), scale: (8.0, 1.0, 8.0))), components: [("bsengine_core::material::Material", "(base_color: (0.0, 0.0, 0.0), alpha_cutoff: 0.5, opacity: 0.4)"), ("bsengine_core::custom_shader::CustomShader", "(path: \"assets/shaders/holes.wgsl\")"), ("bsengine_core::lightmap_static::LightmapStatic", "(resolution_scale: 1.0)")]),"#;
+    let floor = format!(
+        r#"EntityDescriptor(name: "Floor", primitive: Some(Plane), transform: Some((scale: (8.0, 1.0, 8.0))), {STATIC}),"#
+    );
+    let probe = Probe::with_scene("Baked", &format!("{floor}\n    {roof}"));
+    write(
+        &probe.0.join("assets/shaders/holes.wgsl"),
+        "// bsengine: lit\n\
+         fn surface(in: VertOut) -> Surface {\n\
+         \x20   var s = material_surface(in);\n\
+         \x20   s.alpha = select(0.0, 1.0, in.uv.x >= 0.5);\n\
+         \x20   return s;\n\
+         }\n",
+    );
+    for backend in ["cpu", "gpu"] {
+        let (out, _) = probe.bake_on(backend);
+        assert_baked(&out);
+        let half = |u: f32| {
+            [0.3f32, 0.5, 0.7]
+                .map(|v| probe.lightmap_at("Floor", u, v)[0])
+                .iter()
+                .sum::<f32>()
+                / 3.0
+        };
+        let (open, shaded) = (half(0.25), half(0.75));
+        eprintln!("{backend}: open {open}, shaded {shaded}");
+        assert!(
+            open > 0.4 && shaded < 0.25 * open,
+            "{backend}: lit under the holes alone: {open}, {shaded}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// `--bake` reads what a lit custom shader emits where each ray lands, as
 /// bright as it is: a floor whose `surface` glows 3 red on its -x half and 3
 /// green on its +x half lights the board over each with its own half's

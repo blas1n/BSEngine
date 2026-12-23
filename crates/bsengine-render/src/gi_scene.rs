@@ -202,13 +202,20 @@ fn emissive_map(
 /// discards all of it. Before, the tracers stopped at a cutout whole: a
 /// fence shadowed its whole panel in a lightmap and the probes behind it.
 ///
-/// 0 for a terrain chunk, which has no cutoff, and for a lit custom shader:
-/// its alpha is its `surface`'s, which its albedo layer does not hold yet,
-/// and the texture's alpha would clip it where the shader does not.
+/// The cutoff alone for a lit custom shader the GI can draw (`lit`): its
+/// albedo layer holds its `surface`'s alpha, which the shader's passes test
+/// against the cutoff as it is -- the material's opacity is in that alpha
+/// already, or left out of it, as the author wrote it. Over the opacity
+/// again, a shader that reads it would be clipped by it twice.
+///
+/// 0 for a terrain chunk, which has no cutoff.
 fn alpha_clip(mat: Option<&Material>, splat: Option<&TerrainSplat>, lit: bool) -> f32 {
-    let Some(m) = mat.filter(|m| splat.is_none() && !lit && m.alpha_cutoff > 0.0) else {
+    let Some(m) = mat.filter(|m| splat.is_none() && m.alpha_cutoff > 0.0) else {
         return 0.0;
     };
+    if lit {
+        return m.alpha_cutoff;
+    }
     if m.opacity <= 0.0 {
         return f32::MAX;
     }
@@ -568,6 +575,8 @@ mod tests {
             base_color: Vec3::new(0.2, 0.4, 0.6).into(),
             roughness: 0.7,
             texture_id: Some(7),
+            alpha_cutoff: 0.5,
+            opacity: 0.8,
             ..Default::default()
         };
         let mut spawn = |path: &str, statik: bool| {
@@ -598,11 +607,16 @@ mod tests {
         // Rows come in entity order, the static one in its own list.
         let mut moving = dynamics.iter();
         for (entity, path, statik) in entities {
-            let texture = if statik {
-                statics[0].texture
+            let (texture, clip) = if statik {
+                (statics[0].texture, statics[0].alpha_clip)
             } else {
-                moving.next().expect("a row per moving entity").texture
+                let row = moving.next().expect("a row per moving entity");
+                (row.texture, row.alpha_clip)
             };
+            // The surface's alpha against the cutoff alone; a material's
+            // texture against the cutoff over its opacity.
+            let want_clip = if path == lit_path { 0.5 } else { 0.625 };
+            assert_eq!(clip, want_clip, "'{path}', static: {statik}");
             let want = if path == lit_path {
                 Some((
                     GiAlbedoSource::Lit(GiLit {
@@ -739,6 +753,32 @@ mod tests {
                 world.despawn(e);
             }
         }
+    }
+
+    /// A lit custom shader's cutoff is the material's as it is, over no
+    /// opacity: what its layer holds is its `surface`'s alpha, which its
+    /// passes test against the cutoff alone. Before this it had none, and
+    /// was opaque to the tracers.
+    #[test]
+    fn a_lit_rows_alpha_clip_is_its_cutoff_alone() {
+        let material = Material {
+            alpha_cutoff: 0.5,
+            opacity: 0.8,
+            ..Default::default()
+        };
+        assert_eq!(alpha_clip(Some(&material), None, true), 0.5);
+        assert_eq!(alpha_clip(Some(&material), None, false), 0.625, "premise");
+        let uncut = Material {
+            alpha_cutoff: 0.0,
+            ..material.clone()
+        };
+        assert_eq!(alpha_clip(Some(&uncut), None, true), 0.0);
+        let clear = Material {
+            opacity: 0.0,
+            ..material
+        };
+        assert_eq!(alpha_clip(Some(&clear), None, true), 0.5);
+        assert_eq!(alpha_clip(None, None, true), 0.0);
     }
 
     /// A row's cutoff is the material's over its opacity, so a tracer tests

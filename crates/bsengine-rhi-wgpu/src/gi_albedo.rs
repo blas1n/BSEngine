@@ -70,6 +70,11 @@
 //! `Material` said. Unity's Meta pass and Godot's `bake_render_uv2` draw a
 //! custom material the same way.
 //!
+//! The layer's alpha is the `surface`'s too, which the tracers clip by
+//! (`hit_passes`) as the shader's own passes do: before this it was 1, and a
+//! shader cutting holes was a solid wall to the GI. Drawn once, as the colour
+//! is, so a dissolve animated by time stays as it was when drawn.
+//!
 //! # A lit shader's emission
 //!
 //! What a lit `surface` emits is drawn too, into a second array beside this

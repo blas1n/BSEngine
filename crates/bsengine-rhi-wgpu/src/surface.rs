@@ -2161,7 +2161,11 @@ fn fs_gi_albedo(in: VertOut) -> GiAlbedoOut {
     camera.cam_forward = -in.world_normal;
     let s = surface(in);
     var out: GiAlbedoOut;
-    out.albedo = vec4<f32>(s.albedo, 1.0);
+    // The surface's alpha beside its colour: where a clipped renderer's
+    // holes are, for the tracers (`hit_passes`). Not the albedo texture's,
+    // which a shader cutting holes by noise does not use. A texel the mesh's
+    // uvs do not cover keeps the clear's 1, so it stops a ray.
+    out.albedo = vec4<f32>(s.albedo, s.alpha);
     out.emission = vec4<f32>(s.emissive, 1.0);
     return out;
 }

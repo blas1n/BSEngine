@@ -45,7 +45,9 @@ pub struct Material {
     /// do the GI's tracers -- the realtime probes, the ray-traced
     /// reflections and the offline bake, shadow rays included: a ray passes
     /// through where the texture's alpha is under the cutoff over
-    /// `opacity`. A lit custom shader is still opaque to them.
+    /// `opacity`; for a lit custom shader, where its `surface`'s alpha, as
+    /// drawn once into its GI layer, is under the cutoff (a hole that moves
+    /// with time stays where it was drawn).
     pub alpha_cutoff: f32,
     /// The tangent-space normal map, as a path (or the name a loaded model
     /// registered an embedded image under); empty for none. Read in the

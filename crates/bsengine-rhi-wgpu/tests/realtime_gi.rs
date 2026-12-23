@@ -5484,6 +5484,82 @@ fn a_lit_custom_shaders_floor_bounces_its_surface_where_each_ray_lands() {
     }
 }
 
+/// A lit custom shader's ceiling clipped by its `surface`'s alpha lets the
+/// sun and the sky through the holes the shader cuts, and nowhere else: a
+/// black ceiling with no texture, whose surface is see-through where u < 0.5
+/// (over x < 0). The alpha is the shader's alone, so a tracer reading a
+/// texture's -- or the layer as it was, alpha 1 everywhere -- sees a solid
+/// roof. Static (the triangle's cutoff and layer) and moving (the
+/// instance's, the ceiling built 50 units off and placed back). Uncut is the
+/// premise: it covers the hole's side too.
+#[test]
+fn a_lit_shaders_cut_ceiling_lets_light_through_the_holes_it_cuts() {
+    let path = "shaders/holes.wgsl";
+    let shader = "// bsengine: lit\n\
+         fn surface(in: VertOut) -> Surface {\n\
+         \x20   var s = material_surface(in);\n\
+         \x20   s.albedo = vec3<f32>(0.0);\n\
+         \x20   s.alpha = select(0.0, 1.0, in.uv.x >= 0.5);\n\
+         \x20   return s;\n\
+         }\n";
+    for moving in [false, true] {
+        let run = |clip: f32| {
+            let mut s = GiScene::sun_overhead(3.0, 0.2);
+            s.add(floor_quad(), Vec3::splat(0.5), Vec3::ZERO);
+            compile_shader(&mut s, path, shader);
+            let ceiling = quad_corners(
+                Vec3::new(-50.0, 3.0, -50.0),
+                Vec3::X * 100.0,
+                Vec3::Z * 100.0,
+            );
+            let texture = lit_texture(path, 1, None, Vec3::ZERO);
+            if moving {
+                let off = Vec3::new(-50.0, 0.0, 0.0);
+                s.add_lit(
+                    ceiling.map(|p| p + off),
+                    Mat4::from_translation(-off),
+                    true,
+                    texture,
+                    Vec3::ZERO,
+                );
+                s.dynamics.last_mut().unwrap().alpha_clip = clip;
+            } else {
+                s.add_lit(ceiling, Mat4::IDENTITY, false, texture, Vec3::ZERO);
+                s.statics.last_mut().unwrap().alpha_clip = clip;
+            }
+            let input = s.input(floor_volume(), 0.0, 1 << 20);
+            s.run(&input, 6);
+            assert_eq!(
+                s.scene.surface.gi_albedo_stats().lits_drawn,
+                1,
+                "premise: the ceiling's layer is the shader's"
+            );
+            // Probes 0 and 1 at y = 0.5, 2 and 3 at y = 2.5; x = -1 then +1.
+            (
+                [
+                    s.irradiance(0, Vec3::NEG_Y).x,
+                    s.irradiance(1, Vec3::NEG_Y).x,
+                ],
+                [s.irradiance(2, Vec3::Y).x, s.irradiance(3, Vec3::Y).x],
+            )
+        };
+        let (down, up) = run(0.5);
+        assert!(
+            down[0] > 0.35 && down[1] < 0.15,
+            "moving {moving}: the floor sunlit under the hole alone: {down:?}"
+        );
+        assert!(
+            up[0] > 0.12 && up[1] < 0.05,
+            "moving {moving}: the sky through the hole alone: {up:?}"
+        );
+        let (down, up) = run(0.0);
+        assert!(
+            down[0] < 0.1 && up[0] < 0.05,
+            "moving {moving}: premise: uncut, the ceiling covers the hole's side: {down:?}, {up:?}"
+        );
+    }
+}
+
 /// A lit renderer's layer is drawn with its own material -- the base colour
 /// (group 1) and the albedo texture (group 3) its draw call binds -- so a
 /// surface that is its material bounces `base colour * texel` at the closed

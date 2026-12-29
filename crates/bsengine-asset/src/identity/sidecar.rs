@@ -523,7 +523,8 @@ mod tests {
              wrap: Clamp,\n        \
              streaming: false,\n        \
              release_pixels: false,\n        \
-             compression: None,\n    \
+             compression: None,\n        \
+             alpha_coverage: 0.0,\n    \
              ))),\n)\n"
         );
         let parsed = Sidecar::from_ron(&text).expect("parse");

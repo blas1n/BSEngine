@@ -281,7 +281,9 @@ pub use shield::Shield;
 pub use skybox::{Skybox, SkyboxPath, SkyboxProjection};
 pub use smaa::{Smaa, SmaaQuality};
 pub use taa::Taa;
-pub use texture_import::{TextureCompression, TextureFilter, TextureImportSettings, TextureWrap};
+pub use texture_import::{
+    CoverageCutoff, TextureCompression, TextureFilter, TextureImportSettings, TextureWrap,
+};
 pub use texture_streaming_config::TextureStreamingSettings;
 pub use time::{Time, TimeSystems};
 pub use timeline::{

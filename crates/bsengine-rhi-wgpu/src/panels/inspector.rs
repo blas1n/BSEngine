@@ -606,6 +606,17 @@ fn draw_asset_import(ui: &mut egui::Ui, insp: &mut bsengine_core::InspectorState
             .on_disabled_hover_text(
                 "Streaming needs mipmaps: it brings the chain in level by level.",
             );
+            ui.add_enabled(
+                t.mipmaps,
+                egui::Slider::new(&mut t.alpha_coverage.0, 0.0..=1.0).text("Alpha coverage"),
+            )
+            .on_hover_text(
+                "For an alpha-clipped texture such as foliage: the alpha cutoff its \
+                 material uses. Each mip keeps the share of texels that pass it at full \
+                 size, so the shape does not thin out with distance (Unity's Preserve \
+                 Coverage). 0 is off.",
+            )
+            .on_disabled_hover_text("Alpha coverage is about the mips; turn Mipmaps on.");
             ui.checkbox(&mut t.release_pixels, "Release pixels after upload")
                 .on_hover_text(
                     "Drops the decoded pixels from system memory once the texture is on \

@@ -296,7 +296,11 @@ pub fn game_tools(root: PathBuf) -> Vec<McpTool> {
                 the three as ASTC 4x4, a byte a texel, which an Android package ships \
                 encoded), else it uploads uncompressed \
                 with a warning; not for data textures such as normal maps, whose blocks \
-                show as banding).\n\
+                show as banding), \
+                `alpha_coverage` (number 0..1, default 0 = off -- for an alpha-clipped \
+                texture such as foliage, the `alpha_cutoff` of its material: each mip \
+                keeps the share of texels passing it at full size, so the shape does not \
+                thin out with distance; needs `mipmaps`, and not Bc1).\n\
                 Models (glb, gltf): `scale` (number > 0, default 1.0 -- baked into vertices, \
                 skeleton, bind matrices and animation keys; 0.01 brings a centimetre file to \
                 metres), `import_animations` (bool, default true).\n\n\
@@ -682,6 +686,16 @@ fn asset_import_settings(root: &Path, args: Value) -> McpToolOutput {
             return McpToolOutput::error(&format!("invalid {} import settings: {e}", report.kind))
         }
     };
+    if let ImportSettings::Texture(t) = &settings {
+        // A percentage (`50`) would pass nothing and leave the mips as they
+        // were, silently.
+        if !(0.0..=1.0).contains(&t.alpha_coverage.0) {
+            return McpToolOutput::error(&format!(
+                "alpha_coverage is an alpha cutoff from 0 (off) to 1, got {}",
+                t.alpha_coverage.0
+            ));
+        }
+    }
     if let ImportSettings::Model(m) = &settings {
         // The loader would read a bad scale as 1.0 and warn; here somebody is
         // asking for it, so refuse instead of writing a value that will be
@@ -1337,6 +1351,7 @@ mod tests {
                 // Never edited, so the field's default: on.
                 release_pixels: true,
                 compression: bsengine_core::TextureCompression::None,
+                alpha_coverage: Default::default(),
             },
             "the second edit keeps the first's srgb: false"
         );
@@ -1396,6 +1411,10 @@ mod tests {
             (
                 json!({"game": "g", "path": png, "settings": 3}),
                 "must be an object",
+            ),
+            (
+                json!({"game": "g", "path": png, "settings": {"alpha_coverage": 50}}),
+                "alpha_coverage is an alpha cutoff",
             ),
             (
                 json!({"game": "g", "path": "assets/models/fox.glb", "settings": {"scale": 0}}),

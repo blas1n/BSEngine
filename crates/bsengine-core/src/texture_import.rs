@@ -106,6 +106,46 @@ pub struct TextureImportSettings {
     /// still parses, as uncompressed.
     #[serde(default)]
     pub compression: TextureCompression,
+    /// The alpha cutoff whose coverage the mip chain keeps: each level's
+    /// alpha is scaled so that as large a share of its texels passes the
+    /// cutoff as passes it at full size. Averaging alone thins an
+    /// alpha-clipped texture as it recedes -- a leaf texel of 1 beside three
+    /// of 0 averages to 0.25 and is clipped, so a distant tree loses its
+    /// leaves. Unity's "Preserve Coverage" with its reference value, Unreal's
+    /// "Alpha Coverage" setting.
+    ///
+    /// The value is the `alpha_cutoff` of the material that draws the
+    /// texture (a texture does not know its material). `0`, the default,
+    /// is off. Level 0 and the colour channels are never changed. No effect
+    /// without `mipmaps`, or with `Bc1`, which stores no alpha.
+    ///
+    /// `serde(default)` so every sidecar written before this field existed
+    /// still parses, as off.
+    #[serde(default)]
+    pub alpha_coverage: CoverageCutoff,
+}
+
+/// An alpha cutoff, `0` for none; see
+/// [`TextureImportSettings::alpha_coverage`]. Spelled as a bare number.
+///
+/// Its own type only so the settings stay `Eq` and `Hash`: equality is of
+/// the bits.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CoverageCutoff(pub f32);
+
+impl PartialEq for CoverageCutoff {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for CoverageCutoff {}
+
+impl std::hash::Hash for CoverageCutoff {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
 }
 
 /// Block compression for a texture's GPU copy.
@@ -160,6 +200,7 @@ impl Default for TextureImportSettings {
             streaming: false,
             release_pixels: default_release_pixels(),
             compression: TextureCompression::None,
+            alpha_coverage: CoverageCutoff(0.0),
         }
     }
 }
@@ -183,6 +224,7 @@ impl TextureImportSettings {
             streaming: false,
             release_pixels: false,
             compression: TextureCompression::None,
+            alpha_coverage: CoverageCutoff(0.0),
         }
     }
 }
@@ -247,10 +289,10 @@ mod tests {
         let text = ron::to_string(&TextureImportSettings::default()).unwrap();
         assert_eq!(
             text,
-            "(srgb:true,mipmaps:true,filter:Linear,wrap:Repeat,streaming:false,release_pixels:true,compression:None)"
+            "(srgb:true,mipmaps:true,filter:Linear,wrap:Repeat,streaming:false,release_pixels:true,compression:None,alpha_coverage:0.0)"
         );
         let parsed: TextureImportSettings = ron::from_str(
-            "(srgb: false, mipmaps: false, filter: Nearest, wrap: Mirror, streaming: true, release_pixels: false, compression: Bc3)",
+            "(srgb: false, mipmaps: false, filter: Nearest, wrap: Mirror, streaming: true, release_pixels: false, compression: Bc3, alpha_coverage: 0.5)",
         )
         .unwrap();
         assert_eq!(
@@ -263,6 +305,7 @@ mod tests {
                 streaming: true,
                 release_pixels: false,
                 compression: TextureCompression::Bc3,
+                alpha_coverage: CoverageCutoff(0.5),
             }
         );
     }
@@ -298,6 +341,11 @@ mod tests {
             parsed.compression,
             TextureCompression::None,
             "a sidecar from before compression existed is uncompressed, as it was"
+        );
+        assert_eq!(
+            parsed.alpha_coverage,
+            CoverageCutoff(0.0),
+            "and keeps its mips as they were"
         );
     }
 }

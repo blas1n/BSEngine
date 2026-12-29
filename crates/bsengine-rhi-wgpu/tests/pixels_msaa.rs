@@ -12,6 +12,7 @@ use bsengine_rhi_wgpu::particles::{ParticleBatch, ParticleInstance};
 use common::{Draw, Harness, Light, Pixels, Scene, HEIGHT, WIDTH};
 use glam::Vec3;
 
+const MSAA: u32 = 4;
 const BACKDROP: f32 = 0.05;
 const SQUARE: f32 = 1.0;
 
@@ -387,4 +388,143 @@ fn an_unlit_custom_shader_and_a_mesh_both_draw_under_msaa() {
         "the frame looks the same away from edges"
     );
     assert!(off.differs_from(&on), "the edges did change under MSAA");
+}
+
+/// A pane that fills the frame, turned so its texture's edge is out of pixel
+/// alignment, glowing where its alpha keeps it: the only edge in the picture
+/// is the cutout's. `left` and `right` are the texture's alpha, filtered to a
+/// ramp between them across the middle of the pane.
+fn cutout(msaa: u32, left: u8, right: u8, cutoff: f32, shader: Option<&str>) -> Pixels {
+    let mut h = Harness::new();
+    let cube = h.cube();
+    let texture = h.two_colour_texture([255, 255, 255, left], [255, 255, 255, right]);
+    let mut pane = Draw::new(cube, Vec3::ZERO)
+        .scaled(Vec3::new(12.0, 12.0, 0.2), Vec3::ZERO)
+        .rotated_z(30f32.to_radians())
+        .colour(Vec3::ZERO)
+        .emissive(Vec3::splat(SQUARE))
+        .textured(texture)
+        .clipped(cutoff);
+    if let Some(source) = shader {
+        h.compile_shader("cutout", source)
+            .expect("the cutout's shader must compile");
+        pane = pane.shader("cutout");
+    }
+    let scene = Scene {
+        draws: vec![pane],
+        msaa,
+        ..flat_scene()
+    };
+    h.render(&scene)
+}
+
+/// Pixels neither the pane's tone nor the clear's, and pixels nearer the
+/// pane's than the clear's. `solid` is the whole pane, `p` a clipped one.
+fn coverage_of(p: &Pixels, solid: &Pixels) -> (u32, u32) {
+    let (hi, mut lo) = (solid.centre_luma(), f32::MAX);
+    for y in 0..p.height {
+        for x in 0..p.width {
+            lo = lo.min(p.luma(x, y));
+        }
+    }
+    assert!(hi - lo > 0.2, "premise: the pane shows against its holes");
+    let margin = 0.1 * (hi - lo);
+    let (mut partial, mut kept) = (0, 0);
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let l = p.luma(x, y);
+            if l > lo + margin && l < hi - margin {
+                partial += 1;
+            }
+            if l > (lo + hi) / 2.0 {
+                kept += 1;
+            }
+        }
+    }
+    (partial, kept)
+}
+
+/// A cutout's edge is smoothed by MSAA, and only its edge: one pixel wide, not
+/// the texture's whole soft ramp, and where the unsmoothed one is. Off, the
+/// frame has two tones (premise: the fixture has no other edge).
+#[test]
+fn a_cutouts_edge_is_smoothed_by_its_coverage() {
+    let solid = cutout(MSAA, 255, 255, 0.5, None);
+    let hard = cutout(1, 0, 255, 0.5, None);
+    let smooth = cutout(MSAA, 0, 255, 0.5, None);
+    let (hard_partial, hard_kept) = coverage_of(&hard, &solid);
+    let (partial, kept) = coverage_of(&smooth, &solid);
+    assert_eq!(
+        hard_partial, 0,
+        "premise: without MSAA a pixel is in or out"
+    );
+    assert!(
+        partial > HEIGHT / 2,
+        "the cutout's edge has in-between pixels: {partial}"
+    );
+    assert!(
+        partial < 3 * HEIGHT,
+        "the edge is about a pixel wide, not the texture's ramp: {partial}"
+    );
+    assert!(
+        kept.abs_diff(hard_kept) < HEIGHT,
+        "the edge stays at the cutoff: {kept} pixels kept, {hard_kept} without MSAA"
+    );
+}
+
+/// A lit custom shader's holes are smoothed by its `surface`'s alpha, not the
+/// texture's: this one mirrors it, so it keeps the other half.
+#[test]
+fn a_lit_shaders_cutout_edge_is_smoothed_by_its_surface() {
+    const MIRRORED: &str = "// bsengine: lit
+fn surface(in: VertOut) -> Surface {
+    var s = material_surface(in);
+    s.alpha = 1.0 - s.alpha;
+    return s;
+}
+";
+    let solid = cutout(MSAA, 255, 255, 0.5, None);
+    let standard = cutout(MSAA, 0, 255, 0.5, None);
+    let mirrored = cutout(MSAA, 0, 255, 0.5, Some(MIRRORED));
+    let (partial, _) = coverage_of(&mirrored, &solid);
+    assert!(
+        partial > HEIGHT / 2 && partial < 3 * HEIGHT,
+        "a smoothed edge about a pixel wide: {partial}"
+    );
+    // Where one is solidly the pane the other is solidly hole.
+    let hi = solid.centre_luma();
+    let both = (0..standard.height)
+        .flat_map(|y| (0..standard.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| standard.luma(x, y) > 0.9 * hi && mirrored.luma(x, y) > 0.9 * hi)
+        .count();
+    assert_eq!(both, 0, "the shader's holes, not the texture's");
+}
+
+/// Coverage is for cutouts alone. With no cutoff an alpha of a half changes
+/// nothing under MSAA -- it must not dither the surface away -- and a cutoff
+/// at exactly a flat surface's alpha keeps all of it, as `fs_main` does.
+#[test]
+fn only_a_cutout_is_thinned_by_its_alpha() {
+    let solid = cutout(MSAA, 255, 255, 0.0, None);
+    let half = cutout(MSAA, 128, 128, 0.0, None);
+    assert_eq!(
+        half.max_channel_diff(&solid),
+        0,
+        "no cutoff: an alpha of a half is not coverage"
+    );
+    // A flat alpha is covered whole by either pipeline, so it takes one that
+    // changes to tell them apart: a ramp down to 0, whose foot the coverage
+    // test would thin at a cutoff of 0.
+    let ramp = cutout(MSAA, 0, 255, 0.0, None);
+    assert_eq!(
+        ramp.max_channel_diff(&solid),
+        0,
+        "no cutoff: not even an alpha of 0 is thinned"
+    );
+    let at_the_cutoff = cutout(MSAA, 255, 255, 1.0, None);
+    assert_eq!(
+        at_the_cutoff.max_channel_diff(&solid),
+        0,
+        "a flat alpha at the cutoff is kept whole"
+    );
 }

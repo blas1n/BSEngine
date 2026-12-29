@@ -38,6 +38,9 @@ pub struct Material {
     /// `alphaCutoff` all come down to "discard below this", and 0 is a
     /// threshold nothing falls under. Below `opacity` 1 the draw is still
     /// blended, with the pixels under the threshold clipped out of it.
+    /// Under MSAA an opaque clipped draw's holes are smoothed by
+    /// alpha-to-coverage: the alpha, sharpened to a pixel about the cutoff,
+    /// picks the samples covered.
     ///
     /// The depth prepass, the shadow passes (sun, spot and point) and the
     /// light and reflection probes' capture clip by the same rule -- for a

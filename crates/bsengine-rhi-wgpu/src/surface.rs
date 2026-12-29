@@ -156,6 +156,35 @@ fn fs_main(in: VertOut) -> SceneOut {
     }
     return shade(in, s);
 }
+
+// `fs_main` for a draw with an `alpha_cutoff` in a multisampled frame, its
+// pipeline's alpha-to-coverage on (`coverage_mesh_desc`): the alpha it
+// returns picks how many of the pixel's samples the draw covers, so a hole's
+// edge is smoothed as a triangle's is. `fs_main` discards a whole pixel at a
+// time, which MSAA cannot smooth.
+//
+// The alpha is not returned as it is -- a soft texture would fade over its
+// whole ramp, in the coverage's dithered steps -- but sharpened to a pixel
+// about the cutoff (`(a - cutoff) / fwidth(a) + 0.5`, as Unity URP's
+// alpha-to-mask does). Where the alpha does not change across the pixel
+// there is no edge to smooth, and the test is `fs_main`'s: the ratio would
+// otherwise give half coverage to a solid surface clipped at exactly its own
+// alpha (a cutoff of 1).
+@fragment
+fn fs_main_coverage(in: VertOut) -> SceneOut {
+    let s = surface(in);
+    let width = fwidth(s.alpha);
+    var coverage = step(model_data.alpha_cutoff, s.alpha);
+    if (width > 1e-5) {
+        coverage = clamp((s.alpha - model_data.alpha_cutoff) / width + 0.5, 0.0, 1.0);
+    }
+    if (coverage <= 0.0) {
+        discard;
+    }
+    var out = shade(in, s);
+    out.colour.a = coverage;
+    return out;
+}
 "#
     };
 }
@@ -4141,6 +4170,24 @@ fn gi_albedo_lit_desc<'a>(
     }
 }
 
+/// [`opaque_mesh_desc`] for a draw with an `alpha_cutoff` in a multisampled
+/// pass: `fs_main_coverage`, with its alpha deciding the samples covered
+/// (alpha-to-coverage). A pipeline of its own because an opaque draw with no
+/// cutoff must not be thinned by its alpha: a texture's alpha below 1 means
+/// nothing there, and would dither the surface away.
+fn coverage_mesh_desc<'a>(
+    label: &'a str,
+    module: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::PipelineLayout,
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    let mut desc = crate::msaa::multisampled(&opaque_mesh_desc(label, module, layout));
+    desc.multisample.alpha_to_coverage_enabled = true;
+    if let Some(fragment) = &mut desc.fragment {
+        fragment.entry_point = Some("fs_main_coverage");
+    }
+    desc
+}
+
 /// The depth prepass for a draw with an `alpha_cutoff`: the depth-only
 /// prepass's vertex stage (`vs_main`, both vertex buffers) and depth state,
 /// plus `fragment` to drop what is clipped -- `fs_depth_clip` for the
@@ -4493,6 +4540,9 @@ struct LitCustomPipelines {
     /// `surface`'s alpha (`fs_depth_clip_surface`), on the reflections'
     /// prepass layout as the standard `depth_clip_pipeline` is.
     depth_clip: std::sync::Arc<wgpu::RenderPipeline>,
+    /// The opaque draw with an `alpha_cutoff` under MSAA
+    /// ([`coverage_mesh_desc`]); `None` without MSAA support.
+    coverage: Option<std::sync::Arc<wgpu::RenderPipeline>>,
     /// Its casters with an `alpha_cutoff` in the directional and spot shadow
     /// passes, then in the point lights' (`shadow_clip_lit_wgsl`), clipped by
     /// its `surface`'s alpha. From the capture's module, so `None` exactly
@@ -4804,6 +4854,13 @@ impl CustomShaderJob {
                 None => (None, None, None),
             };
             LitCustomPipelines {
+                coverage: self.msaa_supported.then(|| {
+                    make(&coverage_mesh_desc(
+                        "lit custom coverage pipeline",
+                        &shader,
+                        &self.pipeline_layout,
+                    ))
+                }),
                 ssr_normal: make(&ssr_normal_desc(
                     "lit custom ssr normal pipeline",
                     &shader,
@@ -4862,6 +4919,9 @@ pub struct WgpuSurface {
     /// [`Self::pipeline`] and [`Self::transparent_pipeline`] for a
     /// multisampled pass (`None` where the adapter cannot).
     pipeline_msaa: Option<std::sync::Arc<wgpu::RenderPipeline>>,
+    /// [`Self::pipeline_msaa`] for a draw with an `alpha_cutoff`
+    /// ([`coverage_mesh_desc`]).
+    coverage_pipeline: Option<std::sync::Arc<wgpu::RenderPipeline>>,
     transparent_pipeline_msaa: Option<std::sync::Arc<wgpu::RenderPipeline>>,
     particles: crate::particles::ParticleRenderer,
     /// GPU-simulated emitters' buffers and the compute pass that steps them;
@@ -7720,6 +7780,13 @@ impl WgpuSurface {
         let pipeline_desc = opaque_mesh_desc("mesh pipeline", &shader, &pipeline_layout);
         let pipeline = device.cached_render_pipeline(&pipeline_desc);
         let pipeline_msaa = crate::msaa::variant(&device, &pipeline_desc, msaa_supported);
+        let coverage_pipeline = msaa_supported.then(|| {
+            device.cached_render_pipeline(&coverage_mesh_desc(
+                "mesh coverage pipeline",
+                &shader,
+                &pipeline_layout,
+            ))
+        });
 
         let transparent_desc =
             transparent_mesh_desc("transparent mesh pipeline", &shader, &pipeline_layout);
@@ -7875,6 +7942,7 @@ impl WgpuSurface {
             pipeline,
             transparent_pipeline,
             pipeline_msaa,
+            coverage_pipeline,
             transparent_pipeline_msaa,
             particles,
             gpu_particles,
@@ -12058,10 +12126,21 @@ impl WgpuSurface {
                 let Some(mesh) = registry.get(*mesh_id) else {
                     continue;
                 };
-                let pipeline = custom_path
+                let mut pipeline = custom_path
                     .as_deref()
                     .and_then(|p| custom_pipelines.get(p))
                     .unwrap_or(mesh_pipeline);
+                // Holes smoothed by the samples: a lit custom shader's by its
+                // own `surface`, anything else drawn here -- one still
+                // compiling too -- by the standard material's.
+                if msaa_on && mat.alpha_cutoff > 0.0 {
+                    let lit = custom_path
+                        .as_deref()
+                        .and_then(|p| self.lit_custom_pipelines.get(p));
+                    pipeline = lit
+                        .map_or(self.coverage_pipeline.as_ref(), |l| l.coverage.as_ref())
+                        .unwrap_or(pipeline);
+                }
                 pass.set_pipeline(pipeline);
                 let tex_bg = self
                     .material_textures

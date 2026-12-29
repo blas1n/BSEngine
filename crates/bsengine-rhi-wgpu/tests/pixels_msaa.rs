@@ -512,6 +512,15 @@ fn only_a_cutout_is_thinned_by_its_alpha() {
         0,
         "no cutoff: an alpha of a half is not coverage"
     );
+    // A flat alpha is covered whole by either pipeline, so it takes one that
+    // changes to tell them apart: a ramp down to 0, whose foot the coverage
+    // test would thin at a cutoff of 0.
+    let ramp = cutout(MSAA, 0, 255, 0.0, None);
+    assert_eq!(
+        ramp.max_channel_diff(&solid),
+        0,
+        "no cutoff: not even an alpha of 0 is thinned"
+    );
     let at_the_cutoff = cutout(MSAA, 255, 255, 1.0, None);
     assert_eq!(
         at_the_cutoff.max_channel_diff(&solid),

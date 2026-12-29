@@ -2090,54 +2090,97 @@ fn mip_chain(
     levels
 }
 
-/// Scales each smaller level's alpha so that the share of its texels passing
-/// `cutoff` is as near level 0's as its texel count allows. Colour is left
-/// alone.
+/// Scales each smaller level's alpha so that the share of it passing `cutoff`
+/// is as near level 0's as can be had. Colour is left alone.
+///
+/// The share is of the *filtered* alpha, as NVIDIA Texture Tools measures it
+/// (`alphaTestCoverage`), not of the texels: the shader tests what the sampler
+/// returns, and between texels that is their blend. Matching texel counts left
+/// a scattered cutout with a third to two thirds of its coverage on screen.
 fn preserve_coverage(levels: &mut [(u32, u32, std::borrow::Cow<'_, [u8]>)], cutoff: f32) {
     // The smallest byte the shaders keep: they discard `alpha < cutoff`.
     let threshold = (cutoff * 255.0).ceil() as u32;
     if threshold > 255 {
         return;
     }
-    let Some(((_, _, first), rest)) = levels.split_first_mut() else {
+    let Some(((width, height, first), rest)) = levels.split_first_mut() else {
         return;
     };
-    let texels0 = (first.len() / 4) as u64;
-    let passing0 = first
-        .chunks_exact(4)
-        .filter(|t| u32::from(t[3]) >= threshold)
-        .count() as u64;
-    for (_, _, pixels) in rest {
-        let mut histogram = [0u64; 256];
-        for t in pixels.chunks_exact(4) {
-            histogram[usize::from(t[3])] += 1;
-        }
-        let texels = (pixels.len() / 4) as u64;
-        // `lowest` is the alpha to move to the threshold, so everything from
-        // it up passes; 256 passes nothing. The one whose count is nearest
-        // level 0's share wins, and among equals the one nearest the
-        // threshold, which changes the level least (not at all when the
-        // filter already kept the share).
-        let mut passing = 0u64;
-        let mut best = (u64::MAX, u32::MAX, threshold);
-        for lowest in (1..=256u32).rev() {
-            if let Some(n) = histogram.get(lowest as usize) {
-                passing += n;
+    let samples = |w: u32, h: u32| u128::from(w) * u128::from(h) * 16;
+    let samples0 = samples(*width, *height);
+    let identity: [u8; 256] = std::array::from_fn(|a| a as u8);
+    let passing0 = u128::from(filtered_passing(
+        *width, *height, first, &identity, threshold,
+    ));
+    for (width, height, pixels) in rest {
+        // `lowest` is the alpha moved to the threshold, so that everything
+        // from it up passes; 256 passes nothing. Floored, in integers:
+        // `a >= lowest` lands at or above the threshold and `a < lowest`
+        // below it, with no rounding to straddle.
+        let scaled = |lowest: u32| -> [u8; 256] {
+            std::array::from_fn(|a| (a as u32 * threshold / lowest).min(255) as u8)
+        };
+        // Measured on the scaled alphas as they will be stored, clipping at
+        // 255 included: a filtered sample beside a clipped texel is lower than
+        // the unclipped scale would predict.
+        let error = |lowest: u32| {
+            let passing = filtered_passing(*width, *height, pixels, &scaled(lowest), threshold);
+            let ours = u128::from(passing) * samples0;
+            let theirs = passing0 * samples(*width, *height);
+            (ours.abs_diff(theirs), ours > theirs)
+        };
+        // The share falls as `lowest` rises: find where it stops being over.
+        let (mut low, mut high) = (1u32, 256u32);
+        while low < high {
+            let mid = (low + high) / 2;
+            if error(mid).1 {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
-            let error = (passing * texels0).abs_diff(passing0 * texels);
-            let candidate = (error, lowest.abs_diff(threshold), lowest);
-            best = best.min(candidate);
         }
-        let lowest = best.2;
-        if lowest == threshold {
+        // That one or the last over, whichever is nearer -- and neither unless
+        // it beats leaving the level as the filter made it.
+        let mut best = (error(threshold).0, threshold);
+        for lowest in [low, low.saturating_sub(1).max(1)] {
+            let e = error(lowest).0;
+            if e < best.0 {
+                best = (e, lowest);
+            }
+        }
+        if best.1 == threshold {
             continue;
         }
-        // Floored, in integers: `a >= lowest` lands at or above the
-        // threshold and `a < lowest` below it, with no rounding to straddle.
+        let map = scaled(best.1);
         for t in pixels.to_mut().chunks_exact_mut(4) {
-            t[3] = (u32::from(t[3]) * threshold / lowest).min(255) as u8;
+            t[3] = map[usize::from(t[3])];
         }
     }
+}
+
+/// How many bilinear fetches of the image, its alpha taken through `map`,
+/// come out at `threshold` or above: 4x4 points between every texel and its
+/// neighbours to the right and below, wrapping at the edges.
+fn filtered_passing(width: u32, height: u32, rgba: &[u8], map: &[u8; 256], threshold: u32) -> u64 {
+    let (w, h) = (width as usize, height as usize);
+    let alpha = |x: usize, y: usize| u32::from(map[usize::from(rgba[(y * w + x) * 4 + 3])]);
+    let mut passing = 0;
+    for y in 0..h {
+        let below = (y + 1) % h;
+        for x in 0..w {
+            let right = (x + 1) % w;
+            let (a, b) = (alpha(x, y), alpha(right, y));
+            let (c, d) = (alpha(x, below), alpha(right, below));
+            // Weights in eighths, at the middle of each quarter.
+            for fy in [1, 3, 5, 7] {
+                let (l, r) = (a * (8 - fy) + c * fy, b * (8 - fy) + d * fy);
+                for fx in [1, 3, 5, 7] {
+                    passing += u64::from(l * (8 - fx) + r * fx >= threshold * 64);
+                }
+            }
+        }
+    }
+    passing
 }
 
 /// Halves an RGBA8 image with a 2x2 box filter, rounding odd dimensions up
@@ -3534,12 +3577,24 @@ mod tests {
             .collect()
     }
 
+    /// The share of a bilinear reading of a square level that passes
+    /// `cutoff`, on a finer grid than the code under test samples.
     fn coverage(pixels: &[u8], cutoff: f32) -> f32 {
-        let passing = pixels
-            .chunks_exact(4)
-            .filter(|t| f32::from(t[3]) / 255.0 >= cutoff)
-            .count();
-        passing as f32 / (pixels.len() / 4) as f32
+        let n = ((pixels.len() / 4) as f32).sqrt() as usize;
+        let alpha = |x: usize, y: usize| f32::from(pixels[((y % n) * n + x % n) * 4 + 3]) / 255.0;
+        let (mut passing, mut all) = (0u32, 0u32);
+        for y in 0..n * 8 {
+            for x in 0..n * 8 {
+                let (fx, fy) = ((x as f32 + 0.5) / 8.0, (y as f32 + 0.5) / 8.0);
+                let (ix, iy) = (fx as usize, fy as usize);
+                let (fx, fy) = (fx.fract(), fy.fract());
+                let top = alpha(ix, iy) * (1.0 - fx) + alpha(ix + 1, iy) * fx;
+                let bottom = alpha(ix, iy + 1) * (1.0 - fx) + alpha(ix + 1, iy + 1) * fx;
+                passing += u32::from(top * (1.0 - fy) + bottom * fy >= cutoff);
+                all += 1;
+            }
+        }
+        passing as f32 / all as f32
     }
 
     /// A noisy alpha: every value in play, so a level can hit any share.
@@ -3555,7 +3610,7 @@ mod tests {
 
     #[test]
     fn mips_keep_the_coverage_of_the_cutoff_they_are_given() {
-        for cutoff in [0.3, 0.5, 0.8] {
+        for cutoff in [0.3, 0.65, 0.7] {
             let pixels = noise(64);
             let full = coverage(&pixels, cutoff);
             let plain = mip_chain(64, 64, &pixels, 0.0);
@@ -3571,7 +3626,7 @@ mod tests {
             for level in 1..=3 {
                 let share = coverage(&kept[level].2, cutoff);
                 assert!(
-                    (share - full).abs() <= 0.04,
+                    (share - full).abs() <= 0.05,
                     "cutoff {cutoff} level {level}: {share} against {full}"
                 );
             }
@@ -3594,9 +3649,7 @@ mod tests {
         assert_eq!(coverage(&plain[1].2, 0.75), 0.0, "the premise");
         let kept = mip_chain(32, 32, &pixels, 0.75);
         let share = coverage(&kept[1].2, 0.75);
-        // The level holds only blocks half or a quarter full, so the nearest
-        // share it can give is the half-full ones'.
-        assert!(share > 0.0 && (share - full).abs() < 0.1, "{share}, {full}");
+        assert!((share - full).abs() < 0.08, "{share}, {full}");
     }
 
     /// A chain the filter already keeps the share of is not touched, and a

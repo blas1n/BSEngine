@@ -2152,7 +2152,7 @@ fn preserve_coverage(levels: &mut [(u32, u32, std::borrow::Cow<'_, [u8]>)], cuto
             continue;
         }
         let map = scaled(best.1);
-        for t in pixels.to_mut().chunks_exact_mut(4) {
+        for t in pixels.to_mut().as_chunks_mut::<4>().0 {
             t[3] = map[usize::from(t[3])];
         }
     }
@@ -3623,8 +3623,8 @@ mod tests {
                 coverage(&plain[3].2, cutoff)
             );
             // Down to 8x8; below that a level has too few texels to say.
-            for level in 1..=3 {
-                let share = coverage(&kept[level].2, cutoff);
+            for (level, mip) in kept.iter().enumerate().take(4).skip(1) {
+                let share = coverage(&mip.2, cutoff);
                 assert!(
                     (share - full).abs() <= 0.05,
                     "cutoff {cutoff} level {level}: {share} against {full}"
@@ -3633,7 +3633,7 @@ mod tests {
             assert_eq!(kept[0].2, plain[0].2, "level 0 is the image");
             for (k, p) in kept.iter().zip(&plain) {
                 assert_eq!((k.0, k.1), (p.0, p.1));
-                for (a, b) in k.2.chunks_exact(4).zip(p.2.chunks_exact(4)) {
+                for (a, b) in k.2.as_chunks::<4>().0.iter().zip(p.2.as_chunks::<4>().0) {
                     assert_eq!(a[..3], b[..3], "colour is left alone");
                 }
             }

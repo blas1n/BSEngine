@@ -650,15 +650,28 @@ fn residency_floor(dims: &[(u32, u32)], format: wgpu::TextureFormat) -> u32 {
 }
 
 /// The cache file name for a chain: a hash of level 0's pixels, its size
-/// and the encoding, so the file follows the image's content and not its
+/// and the encoding (and the coverage cutoff the mips keep, when there is
+/// one -- the same pixels then make a different chain), so the file follows the image's content and not its
 /// path -- a re-imported image lands in a new file, two identical images in
 /// one, and the same image compressed two ways in two.
-fn mip_cache_name(width: u32, height: u32, rgba: &[u8], format: wgpu::TextureFormat) -> String {
+fn mip_cache_name(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    format: wgpu::TextureFormat,
+    alpha_coverage: f32,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&width.to_le_bytes());
     hasher.update(&height.to_le_bytes());
     hasher.update(&encoding_tag(format).to_le_bytes());
     hasher.update(rgba);
+    // Only when on, so every chain cached before the setting existed keeps
+    // its name. The pixels before it are `width * height * 4` bytes, so the
+    // four after them cannot be read as part of the image.
+    if alpha_coverage > 0.0 {
+        hasher.update(&alpha_coverage.to_le_bytes());
+    }
     format!("{}.mips", hasher.finalize().to_hex())
 }
 
@@ -695,7 +708,7 @@ pub fn precook_mip_cache(
     }
     let rgba = image.as_raw();
     let raw = if settings.mipmaps {
-        mip_chain(width, height, rgba)
+        mip_chain(width, height, rgba, settings.alpha_coverage.0)
     } else {
         vec![(width, height, std::borrow::Cow::Borrowed(rgba.as_slice()))]
     };
@@ -711,7 +724,8 @@ pub fn precook_mip_cache(
         })
         .collect::<Option<_>>()?;
     let (bytes, _) = encode_mip_cache(&levels, format);
-    Some((mip_cache_name(width, height, rgba, format), bytes))
+    let name = mip_cache_name(width, height, rgba, format, settings.alpha_coverage.0);
+    Some((name, bytes))
 }
 
 /// What one [`GpuTextureRegistry::step_streaming`] call did.
@@ -999,9 +1013,10 @@ impl GpuTextureRegistry {
         rgba: &[u8],
         levels: &[(u32, u32, std::borrow::Cow<'_, [u8]>)],
         format: wgpu::TextureFormat,
+        alpha_coverage: f32,
     ) -> Option<MipSource> {
         let root = self.mip_cache_root.clone()?;
-        let path = root.join(mip_cache_name(width, height, rgba, format));
+        let path = root.join(mip_cache_name(width, height, rgba, format, alpha_coverage));
         let dims: Vec<(u32, u32)> = levels.iter().map(|(w, h, _)| (*w, *h)).collect();
         if let Some(table) = read_mip_cache_table(&path, &dims, format) {
             // A hit is a use: without this the startup sweep
@@ -1067,6 +1082,7 @@ impl GpuTextureRegistry {
         rgba: &[u8],
         raw: Vec<(u32, u32, std::borrow::Cow<'a, [u8]>)>,
         format: wgpu::TextureFormat,
+        alpha_coverage: f32,
     ) -> Result<
         Vec<(u32, u32, std::borrow::Cow<'a, [u8]>)>,
         Vec<(u32, u32, std::borrow::Cow<'a, [u8]>)>,
@@ -1076,7 +1092,7 @@ impl GpuTextureRegistry {
         }
         let dims: Vec<(u32, u32)> = raw.iter().map(|(w, h, _)| (*w, *h)).collect();
         let cached = self.mip_cache_root.as_ref().map(|root| {
-            let path = root.join(mip_cache_name(width, height, rgba, format));
+            let path = root.join(mip_cache_name(width, height, rgba, format, alpha_coverage));
             (root.clone(), path)
         });
         if let Some((_, path)) = &cached {
@@ -1088,7 +1104,7 @@ impl GpuTextureRegistry {
             }
         }
         let shipped = self.shipped_mip_cache.as_ref().and_then(|lookup| {
-            let bytes = lookup(&mip_cache_name(width, height, rgba, format))?;
+            let bytes = lookup(&mip_cache_name(width, height, rgba, format, alpha_coverage))?;
             levels_from_bytes(&bytes, &dims, format)
         });
         let encoded: Vec<(u32, u32, std::borrow::Cow<'a, [u8]>)> = match shipped {
@@ -1276,7 +1292,7 @@ impl GpuTextureRegistry {
         settings: TextureImportSettings,
     ) -> GpuTexture {
         let raw: Vec<(u32, u32, std::borrow::Cow<'_, [u8]>)> = if settings.mipmaps {
-            mip_chain(width, height, rgba)
+            mip_chain(width, height, rgba, settings.alpha_coverage.0)
         } else {
             vec![(width, height, std::borrow::Cow::Borrowed(rgba))]
         };
@@ -1284,7 +1300,14 @@ impl GpuTextureRegistry {
         // level: a mip of a compressed image would otherwise be a blur of
         // block artefacts, and every reference engine filters first too.
         let mut format = self.upload_format(settings, width, height);
-        let levels = match self.encoded_levels(width, height, rgba, raw, format) {
+        let levels = match self.encoded_levels(
+            width,
+            height,
+            rgba,
+            raw,
+            format,
+            settings.alpha_coverage.0,
+        ) {
             Ok(levels) => levels,
             // ASTC on a device whose build has no encoder (a phone), for an
             // image the package did not bring encoded: uncompressed, as on a
@@ -1316,7 +1339,14 @@ impl GpuTextureRegistry {
                 .unwrap_or(levels.len() - 1) as u32)
                 .min(floor);
             let source = self
-                .cache_chain(width, height, rgba, &levels, format)
+                .cache_chain(
+                    width,
+                    height,
+                    rgba,
+                    &levels,
+                    format,
+                    settings.alpha_coverage.0,
+                )
                 .unwrap_or_else(|| {
                     MipSource::Memory(
                         levels
@@ -2029,7 +2059,16 @@ impl GpuTextureRegistry {
 /// pass per level: user textures are uploaded once, the chain costs a third
 /// of the image again in bytes, and a compute or blit path would need a
 /// pipeline and a bind group per level for the same result.
-fn mip_chain(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, u32, std::borrow::Cow<'_, [u8]>)> {
+///
+/// `alpha_coverage` above 0 is an alpha cutoff whose coverage the smaller
+/// levels keep (`TextureImportSettings::alpha_coverage`); 0 leaves them as
+/// the filter made them.
+fn mip_chain(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    alpha_coverage: f32,
+) -> Vec<(u32, u32, std::borrow::Cow<'_, [u8]>)> {
     let mut levels: Vec<(u32, u32, std::borrow::Cow<'_, [u8]>)> =
         vec![(width, height, std::borrow::Cow::Borrowed(rgba))];
     let (mut w, mut h) = (width, height);
@@ -2042,7 +2081,63 @@ fn mip_chain(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, u32, std::borrow
         w = nw;
         h = nh;
     }
+    if alpha_coverage > 0.0 {
+        // After the whole chain is filtered, so that each level is averaged
+        // from unscaled alpha and one level's rounding does not feed the
+        // next.
+        preserve_coverage(&mut levels, alpha_coverage);
+    }
     levels
+}
+
+/// Scales each smaller level's alpha so that the share of its texels passing
+/// `cutoff` is as near level 0's as its texel count allows. Colour is left
+/// alone.
+fn preserve_coverage(levels: &mut [(u32, u32, std::borrow::Cow<'_, [u8]>)], cutoff: f32) {
+    // The smallest byte the shaders keep: they discard `alpha < cutoff`.
+    let threshold = (cutoff * 255.0).ceil() as u32;
+    if threshold > 255 {
+        return;
+    }
+    let Some(((_, _, first), rest)) = levels.split_first_mut() else {
+        return;
+    };
+    let texels0 = (first.len() / 4) as u64;
+    let passing0 = first
+        .chunks_exact(4)
+        .filter(|t| u32::from(t[3]) >= threshold)
+        .count() as u64;
+    for (_, _, pixels) in rest {
+        let mut histogram = [0u64; 256];
+        for t in pixels.chunks_exact(4) {
+            histogram[usize::from(t[3])] += 1;
+        }
+        let texels = (pixels.len() / 4) as u64;
+        // `lowest` is the alpha to move to the threshold, so everything from
+        // it up passes; 256 passes nothing. The one whose count is nearest
+        // level 0's share wins, and among equals the one nearest the
+        // threshold, which changes the level least (not at all when the
+        // filter already kept the share).
+        let mut passing = 0u64;
+        let mut best = (u64::MAX, u32::MAX, threshold);
+        for lowest in (1..=256u32).rev() {
+            if let Some(n) = histogram.get(lowest as usize) {
+                passing += n;
+            }
+            let error = (passing * texels0).abs_diff(passing0 * texels);
+            let candidate = (error, lowest.abs_diff(threshold), lowest);
+            best = best.min(candidate);
+        }
+        let lowest = best.2;
+        if lowest == threshold {
+            continue;
+        }
+        // Floored, in integers: `a >= lowest` lands at or above the
+        // threshold and `a < lowest` below it, with no rounding to straddle.
+        for t in pixels.to_mut().chunks_exact_mut(4) {
+            t[3] = (u32::from(t[3]) * threshold / lowest).min(255) as u8;
+        }
+    }
 }
 
 /// Halves an RGBA8 image with a 2x2 box filter, rounding odd dimensions up
@@ -2718,9 +2813,9 @@ mod tests {
         // rewritten, not read as if its bytes meant what this version's do.
         let (mut reg, dir) = make_registry_with_cache("bad_file");
         std::fs::create_dir_all(&dir).unwrap();
-        let name = mip_cache_name(256, 256, &pixels, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let name = mip_cache_name(256, 256, &pixels, wgpu::TextureFormat::Rgba8UnormSrgb, 0.0);
         let (mut stale, _) = encode_mip_cache(
-            &mip_chain(256, 256, &pixels),
+            &mip_chain(256, 256, &pixels, 0.0),
             wgpu::TextureFormat::Rgba8UnormSrgb,
         );
         stale[..8].copy_from_slice(b"BSMIPS00");
@@ -3067,12 +3162,12 @@ mod tests {
         assert_ne!(encoding_tag(srgb), encoding_tag(linear));
         let pixels = vec![9u8; 16 * 16 * 4];
         assert_ne!(
-            mip_cache_name(16, 16, &pixels, srgb),
-            mip_cache_name(16, 16, &pixels, linear)
+            mip_cache_name(16, 16, &pixels, srgb, 0.0),
+            mip_cache_name(16, 16, &pixels, linear, 0.0)
         );
         assert_eq!(
-            mip_cache_name(16, 16, &pixels, wgpu::TextureFormat::Bc1RgbaUnormSrgb),
-            mip_cache_name(16, 16, &pixels, wgpu::TextureFormat::Bc1RgbaUnorm),
+            mip_cache_name(16, 16, &pixels, wgpu::TextureFormat::Bc1RgbaUnormSrgb, 0.0),
+            mip_cache_name(16, 16, &pixels, wgpu::TextureFormat::Bc1RgbaUnorm, 0.0),
             "premise: BC's colour space is the view's alone"
         );
     }
@@ -3092,14 +3187,14 @@ mod tests {
         let (name, bytes) =
             precook_mip_cache(&png, settings, CompressionFamily::Astc).expect("ASTC precooks");
         let format = format_for(settings, CompressionFamily::Astc);
-        assert_eq!(name, mip_cache_name(64, 64, &rgba, format));
+        assert_eq!(name, mip_cache_name(64, 64, &rgba, format, 0.0));
         let (bc_name, _) = precook_mip_cache(&png, settings, CompressionFamily::Bc).unwrap();
         assert_ne!(
             name, bc_name,
             "a desktop and a phone package ship different files"
         );
 
-        let dims: Vec<(u32, u32)> = mip_chain(64, 64, &rgba)
+        let dims: Vec<(u32, u32)> = mip_chain(64, 64, &rgba, 0.0)
             .iter()
             .map(|(w, h, _)| (*w, *h))
             .collect();
@@ -3420,6 +3515,163 @@ mod tests {
         );
     }
 
+    /// Thin opaque blades on a clear ground: the shape whose mips thin out.
+    /// One texel in four is opaque, in every other 2x2 block, so a box filter
+    /// leaves blocks of alpha 128 (half full) and 0.
+    fn blades(size: u32) -> Vec<u8> {
+        (0..size * size)
+            .flat_map(|i| {
+                let (x, y) = (i % size, i / size);
+                // Columns 0 of every 4: one column of two in a half of the
+                // blocks.
+                let a = if x % 4 == 0 || (x % 8 == 5 && y % 2 == 0) {
+                    255
+                } else {
+                    0
+                };
+                [40, 160, (x * 7) as u8, a]
+            })
+            .collect()
+    }
+
+    fn coverage(pixels: &[u8], cutoff: f32) -> f32 {
+        let passing = pixels
+            .chunks_exact(4)
+            .filter(|t| f32::from(t[3]) / 255.0 >= cutoff)
+            .count();
+        passing as f32 / (pixels.len() / 4) as f32
+    }
+
+    /// A noisy alpha: every value in play, so a level can hit any share.
+    fn noise(size: u32) -> Vec<u8> {
+        (0..size * size)
+            .flat_map(|i| {
+                let h = blake3::hash(&i.to_le_bytes());
+                let a = h.as_bytes()[0];
+                [200, 100, 50, a]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mips_keep_the_coverage_of_the_cutoff_they_are_given() {
+        for cutoff in [0.3, 0.5, 0.8] {
+            let pixels = noise(64);
+            let full = coverage(&pixels, cutoff);
+            let plain = mip_chain(64, 64, &pixels, 0.0);
+            let kept = mip_chain(64, 64, &pixels, cutoff);
+            // The premise: averaging pulls noise to its middle, so without
+            // the setting a level's share is far from level 0's.
+            assert!(
+                (coverage(&plain[3].2, cutoff) - full).abs() > 0.15,
+                "cutoff {cutoff}: {} against {full}",
+                coverage(&plain[3].2, cutoff)
+            );
+            // Down to 8x8; below that a level has too few texels to say.
+            for level in 1..=3 {
+                let share = coverage(&kept[level].2, cutoff);
+                assert!(
+                    (share - full).abs() <= 0.04,
+                    "cutoff {cutoff} level {level}: {share} against {full}"
+                );
+            }
+            assert_eq!(kept[0].2, plain[0].2, "level 0 is the image");
+            for (k, p) in kept.iter().zip(&plain) {
+                assert_eq!((k.0, k.1), (p.0, p.1));
+                for (a, b) in k.2.chunks_exact(4).zip(p.2.chunks_exact(4)) {
+                    assert_eq!(a[..3], b[..3], "colour is left alone");
+                }
+            }
+        }
+    }
+
+    /// Blades a cutoff of 0.75 loses entirely at the first mip.
+    #[test]
+    fn thin_blades_do_not_vanish_from_the_mips() {
+        let pixels = blades(32);
+        let full = coverage(&pixels, 0.75);
+        let plain = mip_chain(32, 32, &pixels, 0.0);
+        assert_eq!(coverage(&plain[1].2, 0.75), 0.0, "the premise");
+        let kept = mip_chain(32, 32, &pixels, 0.75);
+        let share = coverage(&kept[1].2, 0.75);
+        // The level holds only blocks half or a quarter full, so the nearest
+        // share it can give is the half-full ones'.
+        assert!(share > 0.0 && (share - full).abs() < 0.1, "{share}, {full}");
+    }
+
+    /// A chain the filter already keeps the share of is not touched, and a
+    /// cutoff no byte reaches leaves it as it is.
+    #[test]
+    fn coverage_changes_nothing_it_has_no_reason_to() {
+        for alpha in [0u8, 255] {
+            let pixels: Vec<u8> = (0..64).flat_map(|_| [1, 2, 3, alpha]).collect();
+            assert_eq!(mip_chain(8, 8, &pixels, 0.5), mip_chain(8, 8, &pixels, 0.0));
+        }
+        let pixels = noise(8);
+        assert_eq!(mip_chain(8, 8, &pixels, 1.5), mip_chain(8, 8, &pixels, 0.0));
+    }
+
+    /// The cutoff makes a different chain, so it is a different cache file;
+    /// off keeps the name every existing file has. The packager's file is the
+    /// one the runtime asks for.
+    #[test]
+    fn the_coverage_cutoff_is_part_of_the_cache_name() {
+        let pixels = noise(8);
+        let format = wgpu::TextureFormat::Bc3RgbaUnormSrgb;
+        let off = mip_cache_name(8, 8, &pixels, format, 0.0);
+        let half = mip_cache_name(8, 8, &pixels, format, 0.5);
+        assert_ne!(off, half);
+        assert_ne!(half, mip_cache_name(8, 8, &pixels, format, 0.25));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&8u32.to_le_bytes());
+        hasher.update(&8u32.to_le_bytes());
+        hasher.update(&encoding_tag(format).to_le_bytes());
+        hasher.update(&pixels);
+        assert_eq!(off, format!("{}.mips", hasher.finalize().to_hex()));
+
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(8, 8, pixels.clone())
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let settings = TextureImportSettings {
+            compression: bsengine_core::TextureCompression::Bc3,
+            alpha_coverage: bsengine_core::CoverageCutoff(0.5),
+            ..Default::default()
+        };
+        let (name, bytes) = precook_mip_cache(&png, settings, CompressionFamily::Bc).unwrap();
+        assert_eq!(name, half);
+        let plain = TextureImportSettings {
+            alpha_coverage: Default::default(),
+            ..settings
+        };
+        let (_, plain_bytes) = precook_mip_cache(&png, plain, CompressionFamily::Bc).unwrap();
+        assert_ne!(
+            bytes, plain_bytes,
+            "and the shipped levels are the kept ones"
+        );
+    }
+
+    /// Through the registry's own upload: a streamed texture's chain, read
+    /// from the file it writes, is the kept one, under the kept name.
+    #[test]
+    fn an_upload_with_coverage_writes_the_kept_chain() {
+        let (mut reg, dir) = make_registry_with_cache("coverage");
+        let pixels = noise(256);
+        let settings = TextureImportSettings {
+            streaming: true,
+            alpha_coverage: bsengine_core::CoverageCutoff(0.8),
+            ..Default::default()
+        };
+        reg.load_with(256, 256, &pixels, settings);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let path = dir.join(mip_cache_name(256, 256, &pixels, format, 0.8));
+        let chain = mip_chain(256, 256, &pixels, 0.8);
+        let (expected, _) = encode_mip_cache(&chain, format);
+        assert_eq!(std::fs::read(path).expect("written"), expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The box filter, on numbers small enough to check by hand -- and on an
     /// odd width, where the last output texel averages the clamped edge.
     #[test]
@@ -3447,7 +3699,7 @@ mod tests {
         );
         assert_eq!(out[4], 30, "(60 + 0 + 60 + 0 + 2) / 4");
 
-        let chain = mip_chain(5, 3, &[255u8; 5 * 3 * 4]);
+        let chain = mip_chain(5, 3, &[255u8; 5 * 3 * 4], 0.0);
         let sizes: Vec<(u32, u32)> = chain.iter().map(|(w, h, _)| (*w, *h)).collect();
         assert_eq!(sizes, vec![(5, 3), (2, 1), (1, 1)]);
     }
@@ -3637,7 +3889,7 @@ mod tests {
     /// its ends.
     #[test]
     fn the_wanted_level_is_the_smallest_that_covers_the_screen_size() {
-        let chain = mip_chain(256, 256, &[0u8; 256 * 256 * 4]);
+        let chain = mip_chain(256, 256, &[0u8; 256 * 256 * 4], 0.0);
         let levels: Vec<(u32, u32)> = chain.iter().map(|(w, h, _)| (*w, *h)).collect();
         let want = |pixels: f32, bias: i32| wanted_base_for(&levels, pixels, bias);
         assert_eq!(want(100.0, 0), 1, "128 covers 100; 64 does not");
@@ -3654,7 +3906,7 @@ mod tests {
         assert_eq!(want(1.0, 5), 8, "and at the bottom");
 
         // A non-square chain is measured by its larger side.
-        let chain = mip_chain(256, 64, &[0u8; 256 * 64 * 4]);
+        let chain = mip_chain(256, 64, &[0u8; 256 * 64 * 4], 0.0);
         let levels: Vec<(u32, u32)> = chain.iter().map(|(w, h, _)| (*w, *h)).collect();
         assert_eq!(wanted_base_for(&levels, 100.0, 0), 1);
     }

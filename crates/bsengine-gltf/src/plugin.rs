@@ -384,6 +384,48 @@ fn data_images_of(m: &crate::loader::GltfMaterial) -> impl Iterator<Item = DataI
         .chain(orm)
 }
 
+/// The engine's `alpha_cutoff` for a glTF material, 0 for one that clips
+/// nothing.
+///
+/// `MASK`: glTF clips where `baseColorFactor.a * texture.a` is below
+/// `alphaCutoff`. The opacity stays 1 -- below that the draw would be
+/// blended, which `MASK` is not -- so the factor's alpha moves to the
+/// threshold instead: `t * a < c` is `t < c / a`. An alpha of 0 clips
+/// everything, which any threshold above 1 does.
+fn alpha_cutoff_of(m: &crate::loader::GltfMaterial) -> f32 {
+    match m.mask_cutoff {
+        Some(cutoff) if m.base_color[3] > 0.0 => cutoff / m.base_color[3],
+        Some(_) => 2.0,
+        None => 0.0,
+    }
+}
+
+/// The cutoff whose coverage a model's base colour image keeps in its mips
+/// (`TextureImportSettings::alpha_coverage`): the one every mesh drawing it
+/// clips at, or 0 when they do not agree. An embedded image has no `.meta` to
+/// ask for it in, and the model already says what it is clipped at. A mesh
+/// that blends or ignores the alpha rules it out -- a blended one would show
+/// the rescaled alpha.
+fn image_alpha_coverage(
+    image: usize,
+    mesh_tex_indices: &[Option<usize>],
+    mesh_materials: &[crate::loader::GltfMaterial],
+) -> f32 {
+    let mut cutoffs = mesh_tex_indices
+        .iter()
+        .enumerate()
+        .filter(|(_, tex)| **tex == Some(image))
+        .map(|(k, _)| mesh_materials.get(k).map_or(0.0, alpha_cutoff_of));
+    let Some(first) = cutoffs.next() else {
+        return 0.0;
+    };
+    if first <= 1.0 && cutoffs.all(|c| c == first) {
+        first
+    } else {
+        0.0
+    }
+}
+
 /// A glTF material as the engine's: its factors, and its maps by the names
 /// `load_gltf_assets` registered them under.
 fn material_from_gltf(
@@ -398,16 +440,7 @@ fn material_from_gltf(
         // Only a `BLEND` material's alpha is an opacity; `OPAQUE` says to
         // ignore it, and `MASK` clips by it (below).
         opacity: if m.blend { m.base_color[3] } else { 1.0 },
-        // `MASK`: glTF clips where `baseColorFactor.a * texture.a` is below
-        // `alphaCutoff`. The opacity stays 1 -- below that the draw would
-        // be blended, which `MASK` is not -- so the factor's alpha moves to
-        // the threshold instead: `t * a < c` is `t < c / a`. An alpha of 0
-        // clips everything, which any threshold above 1 does.
-        alpha_cutoff: match m.mask_cutoff {
-            Some(cutoff) if m.base_color[3] > 0.0 => cutoff / m.base_color[3],
-            Some(_) => 2.0,
-            None => 0.0,
-        },
+        alpha_cutoff: alpha_cutoff_of(m),
         metallic: m.metallic,
         roughness: m.roughness,
         emissive: glam::Vec3::from(m.emissive).into(),
@@ -514,8 +547,16 @@ fn load_gltf_assets(
             loaded
                 .images
                 .iter()
-                .map(|img| {
-                    let settings = bsengine_core::TextureImportSettings::default();
+                .enumerate()
+                .map(|(i, img)| {
+                    let settings = bsengine_core::TextureImportSettings {
+                        alpha_coverage: bsengine_core::CoverageCutoff(image_alpha_coverage(
+                            i,
+                            &loaded.mesh_tex_indices,
+                            &loaded.mesh_materials,
+                        )),
+                        ..Default::default()
+                    };
                     let id = tr.load_with(img.width, img.height, &img.rgba, settings);
                     // Its mean colour, for GI's tracers, which sample no
                     // texture: a model's colour is mostly its base colour
@@ -2187,6 +2228,107 @@ mod tests {
             registry.get_settings(emissive).unwrap().srgb,
             "the emissive map is colour"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only when every mesh drawing an image clips it at one cutoff do its
+    /// mips keep that coverage.
+    #[test]
+    fn an_images_coverage_is_the_cutoff_all_its_meshes_clip_at() {
+        let mask = |cutoff: f32, alpha: f32| crate::loader::GltfMaterial {
+            base_color: [1.0, 1.0, 1.0, alpha],
+            mask_cutoff: Some(cutoff),
+            ..Default::default()
+        };
+        let opaque = crate::loader::GltfMaterial::default();
+        let materials = [
+            mask(0.5, 1.0),
+            mask(0.4, 0.8),
+            mask(0.25, 1.0),
+            opaque.clone(),
+            mask(0.5, 0.0),
+        ];
+        let of = |tex: &[Option<usize>]| image_alpha_coverage(0, tex, &materials);
+        assert_eq!(of(&[Some(0)]), 0.5);
+        assert_eq!(of(&[Some(0), Some(0)]), 0.5, "0.4 / 0.8 is the same cutoff");
+        assert_eq!(of(&[Some(0), None, Some(0)]), 0.0, "0.5 and 0.25 differ");
+        assert_eq!(of(&[Some(0), None, None, Some(0)]), 0.0, "one is opaque");
+        assert_eq!(of(&[None, None, None, Some(0)]), 0.0, "only opaque");
+        assert_eq!(of(&[Some(1)]), 0.0, "no mesh draws image 0");
+        assert_eq!(
+            of(&[None, None, None, None, Some(0)]),
+            0.0,
+            "a cutoff no texel passes keeps nothing"
+        );
+    }
+
+    /// Through the real plugin: a `MASK` model's base colour image, which has
+    /// no `.meta`, is uploaded keeping the coverage of its material's cutoff.
+    #[test]
+    fn a_mask_models_base_colour_image_keeps_its_coverage() {
+        const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoaPj/HwAGggL/s75RMwAAAABJRU5ErkJggg==";
+        fn f32s(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        let mut buffer = f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        buffer.extend(f32s(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]));
+        let gltf = format!(
+            r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0]}}],
+  "nodes": [{{"mesh": 0}}],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "material": 0}}]}}],
+  "materials": [{{
+    "alphaMode": "MASK",
+    "alphaCutoff": 0.25,
+    "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}
+  }}],
+  "textures": [{{"source": 0}}],
+  "images": [{{"uri": "data:image/png;base64,{PNG_1X1}"}}],
+  "buffers": [{{"byteLength": 60, "uri": "data:application/octet-stream;base64,{}"}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+    {{"buffer": 0, "byteOffset": 36, "byteLength": 24}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}}
+  ]
+}}"#,
+            crate::loader::base64(&buffer)
+        );
+        let dir = std::env::temp_dir().join(format!("bsengine-gltf-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mask.gltf");
+        std::fs::write(&file, gltf).unwrap();
+        let path = file.to_str().unwrap().to_owned();
+
+        let mut app = new_app();
+        app.insert_resource(bsengine_core::ProjectDir(
+            dir.to_string_lossy().into_owned(),
+        ));
+        app.add_plugins(bsengine_asset::AssetPlugin);
+        app.add_plugins(WgpuRHIPlugin::windowed());
+        app.add_plugins(GltfPlugin);
+        app.init_resource::<bsengine_render::texture_cache::TextureCache>();
+        insert_headless_gpu_registries(&mut app);
+        let e = app.world_mut().spawn(GltfAsset::new(path)).id();
+        for _ in 0..200 {
+            app.update();
+            if app.world().get::<GltfLoaded>(e).is_some() {
+                break;
+            }
+        }
+        let material = app
+            .world()
+            .get::<Material>(e)
+            .expect("the triangle spawned");
+        let id = material.texture_id.expect("textured");
+        let registry = app.world().resource::<GpuTextureRegistry>();
+        let settings = registry.get_settings(id).unwrap();
+        assert_eq!(settings.alpha_coverage.0, 0.25);
+        assert_eq!(material.alpha_cutoff, 0.25);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -506,6 +506,7 @@ mod tests {
                 streaming: false,
                 release_pixels: false,
                 compression: bsengine_core::TextureCompression::None,
+                alpha_coverage: Default::default(),
             })),
         };
         let text = tuned.to_ron().expect("serialise");

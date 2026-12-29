@@ -624,3 +624,61 @@ fn a_probe_does_not_capture_what_is_clipped() {
         "the ceiling clipped is not captured: the mirror shows {clipped:?}"
     );
 }
+
+/// A cutout seen small keeps as much of itself as the texture has, when the
+/// texture's mips keep its coverage -- and, the premise, all but vanishes
+/// when they do not. The texture is one texel in three opaque, scattered: a
+/// few levels down every texel averages to about a third, under the cutoff.
+#[test]
+fn a_distant_cutout_keeps_its_coverage_in_the_mips() {
+    const SIZE: u32 = 256;
+    let speckles: Vec<u8> = (0..SIZE * SIZE)
+        .flat_map(|i| {
+            // A fixed scatter: no rows or diagonals a mip could keep whole.
+            let mut x = i.wrapping_mul(0x9E37_79B1) ^ 0x5bd1_e995;
+            x = (x ^ (x >> 15)).wrapping_mul(0x2c1b_3c6d);
+            x ^= x >> 13;
+            [255, 255, 255, if x % 100 < 35 { 255 } else { 0 }]
+        })
+        .collect();
+    let pane = |coverage: f32, opacity: f32, cutoff: f32| {
+        let speckles = &speckles;
+        render(move |h, _| {
+            // Tiled, so the whole pane samples levels far down the chain.
+            let cube = h.cube_uv_scaled(8.0);
+            let t = h.texture_with(
+                bsengine_core::TextureImportSettings {
+                    alpha_coverage: bsengine_core::CoverageCutoff(coverage),
+                    ..Default::default()
+                },
+                SIZE,
+                SIZE,
+                speckles,
+            );
+            scene(
+                cube,
+                Draw::new(cube, Vec3::ZERO)
+                    .textured(t)
+                    .clipped(cutoff)
+                    .opacity(opacity),
+            )
+        })
+    };
+    let behind = pane(0.0, 0.0, 0.0);
+    let whole = pane(0.0, 1.0, 0.0);
+    let kept = |p: &Pixels| {
+        let s = split(p, &behind, &whole);
+        let covered = s.as_whole + s.neither;
+        covered as f32 / (covered + s.as_behind.len()) as f32
+    };
+    let plain = kept(&pane(0.0, 1.0, 0.6));
+    assert!(
+        plain < 0.05,
+        "premise: the plain mips lose the cutout, {plain} of the pane left"
+    );
+    let preserved = kept(&pane(0.6, 1.0, 0.6));
+    assert!(
+        (0.2..0.55).contains(&preserved),
+        "about the texture's 35% is left: {preserved}"
+    );
+}

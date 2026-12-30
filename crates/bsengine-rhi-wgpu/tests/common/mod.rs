@@ -382,6 +382,7 @@ pub struct Scene {
     /// Colour grading for this camera, or `None` for none -- what an
     /// absent component means on a real camera.
     pub color_grading: Option<bsengine_core::ColorGrading>,
+    pub vignette: Option<bsengine_core::Vignette>,
     /// Depth of field for this camera, or `None` for none.
     pub depth_of_field: Option<bsengine_core::DepthOfField>,
     /// MSAA sample count for the geometry passes: 1 (the default) is off.
@@ -425,6 +426,7 @@ impl Default for Scene {
             reflection_probes: Vec::new(),
             fog: None,
             color_grading: None,
+            vignette: None,
             depth_of_field: None,
             msaa: 1,
             motion_blur: None,
@@ -1123,6 +1125,7 @@ struct VertOut {{
         let proj = Mat4::perspective_rh(60.0_f32.to_radians(), aspect, 0.1, 100.0);
         let view = Mat4::look_at_rh(scene.camera_pos, scene.look_at, Vec3::Y);
         let view_proj = proj * view;
+        self.surface.set_vignette(scene.vignette);
 
         let draw_calls: Vec<DrawCall> = scene
             .draws

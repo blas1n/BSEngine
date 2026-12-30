@@ -750,6 +750,20 @@ struct ShownColorLut {
 }
 
 /// Keeps the post pass's colour LUT in sync with the camera's
+/// The first camera's `Vignette`, to the surface; `None` when it has none,
+/// so that removing the component removes the effect.
+fn sync_vignette(
+    mut surface: Option<ResMut<WgpuSurfaceResource>>,
+    cameras: Query<Option<&bsengine_core::Vignette>, bevy_ecs::prelude::With<Camera>>,
+) {
+    let Some(surface) = surface.as_mut() else {
+        return;
+    };
+    surface
+        .0
+        .set_vignette(cameras.iter().next().flatten().copied());
+}
+
 /// `ColorGrading::lut`, through the texture cache -- [`sync_skybox`]'s
 /// arrangement, for the same reasons: one owner of the GPU copy, asked by
 /// path, and re-copied when the registry rebuilds the object (a hot reload).
@@ -1769,6 +1783,7 @@ impl Plugin for RenderPlugin {
                     rebuild_modified_shaders,
                     sync_skybox,
                     sync_color_lut,
+                    sync_vignette,
                     crate::realtime_gi::feed_realtime_gi,
                     crate::realtime_gi::feed_baked_probes,
                     crate::realtime_gi::feed_ssgi,
@@ -5037,6 +5052,43 @@ mod tests {
             .remove::<bsengine_core::ColorGrading>();
         app.update();
         assert_eq!(seen(&app), None, "removing the component removes the grade");
+    }
+
+    /// A camera's `Vignette` reaches the renderer, and taking it off takes it
+    /// away again.
+    #[test]
+    fn a_cameras_vignette_reaches_the_renderer() {
+        let mut app = new_app();
+        app.add_plugins(bsengine_asset::AssetPlugin);
+        app.add_plugins(WgpuRHIPlugin::offscreen(64, 64, false));
+        app.add_plugins(RenderPlugin);
+        app.update();
+        let vignette = bsengine_core::Vignette {
+            intensity: 0.6,
+            ..Default::default()
+        };
+        let camera = app
+            .world_mut()
+            .spawn((
+                Camera::default(),
+                Transform::from_position(Vec3::new(0.0, 0.0, 10.0)),
+                vignette,
+            ))
+            .id();
+        app.update();
+        let seen = |app: &bevy_app::App| {
+            app.world()
+                .resource::<bsengine_rhi_wgpu::WgpuSurfaceResource>()
+                .0
+                .vignette()
+        };
+        assert_eq!(seen(&app), Some(vignette));
+
+        app.world_mut()
+            .entity_mut(camera)
+            .remove::<bsengine_core::Vignette>();
+        app.update();
+        assert_eq!(seen(&app), None, "removing the component removes it");
     }
 
     /// The regression test that matters: an entity beside a large occluder

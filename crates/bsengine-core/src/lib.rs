@@ -206,6 +206,8 @@ pub use behavior_tree::{
 pub use bloom::Bloom;
 pub use camera::Camera;
 pub use color_grading::ColorGrading;
+/// Darkening toward the edges of the picture.
+pub mod vignette;
 pub use cursor_config::CursorConfig;
 pub use cursor_pos::CursorPos;
 pub use custom_shader::CustomShader;
@@ -298,6 +300,7 @@ pub use ui_fonts::{UiFont, UiFonts};
 pub use ui_scale::{UiScale, UiScaleFactor, UiScaleMode};
 pub use ui_state::{UiAlign, UiAnchor, UiAutoTranslate, UiDirection, UiRect, UiState, UiWidget};
 pub use video::{VideoFrameData, VideoFrames, VideoPlayer, VideoStatus};
+pub use vignette::Vignette;
 pub use visible::Visible;
 pub use volumetric_fog::VolumetricFog;
 

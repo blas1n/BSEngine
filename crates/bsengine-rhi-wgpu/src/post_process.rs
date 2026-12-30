@@ -52,7 +52,7 @@ pub const VELOCITY_NONE: wgpu::Color = wgpu::Color {
     a: 0.0,
 };
 const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const CONFIG_SIZE: u64 = 96;
+const CONFIG_SIZE: u64 = 128;
 const SSAO_CAM_SIZE: u64 = 128;
 const TAA_CAM_SIZE: u64 = 128;
 
@@ -887,6 +887,8 @@ struct PostProcessConfig {
     ssao_enabled: u32, taa_enabled: u32, taa_history_blend: f32, taa_clamp_strength: f32,
     grade_enabled: u32, grade_contrast: f32, grade_saturation: f32, grade_lut_contribution: f32,
     grade_filter_r: f32, grade_filter_g: f32, grade_filter_b: f32, grade_lut_size: u32,
+    vignette_r: f32, vignette_g: f32, vignette_b: f32, vignette_intensity: f32,
+    vignette_smoothness: f32, _vignette_pad0: u32, _vignette_pad1: u32, _vignette_pad2: u32,
 }
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(1) var tex_sampler: sampler;
@@ -2023,6 +2025,8 @@ struct PostProcessConfig {
     ssao_enabled: u32, taa_enabled: u32, taa_history_blend: f32, taa_clamp_strength: f32,
     grade_enabled: u32, grade_contrast: f32, grade_saturation: f32, grade_lut_contribution: f32,
     grade_filter_r: f32, grade_filter_g: f32, grade_filter_b: f32, grade_lut_size: u32,
+    vignette_r: f32, vignette_g: f32, vignette_b: f32, vignette_intensity: f32,
+    vignette_smoothness: f32, _vignette_pad0: u32, _vignette_pad1: u32, _vignette_pad2: u32,
 }
 struct SsaoCamera {
     proj: mat4x4<f32>,
@@ -2228,6 +2232,8 @@ struct PostProcessConfig {
     ssao_enabled: u32, taa_enabled: u32, taa_history_blend: f32, taa_clamp_strength: f32,
     grade_enabled: u32, grade_contrast: f32, grade_saturation: f32, grade_lut_contribution: f32,
     grade_filter_r: f32, grade_filter_g: f32, grade_filter_b: f32, grade_lut_size: u32,
+    vignette_r: f32, vignette_g: f32, vignette_b: f32, vignette_intensity: f32,
+    vignette_smoothness: f32, _vignette_pad0: u32, _vignette_pad1: u32, _vignette_pad2: u32,
 }
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(1) var hdr_sampler: sampler;
@@ -2391,12 +2397,27 @@ fn apply_tonemap_hdr(color: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(hdr_curve(x.r), hdr_curve(x.g), hdr_curve(x.b));
 }
 
+// `Vignette`, on the scene-referred image before the tone curve. URP's shape:
+// the distance from the centre in UV, so the ellipse follows the screen,
+// stretched by the intensity, with the smoothness as the falloff's exponent.
+fn apply_vignette(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    if config.vignette_intensity <= 0.0 {
+        return c;
+    }
+    let d = (uv - vec2<f32>(0.5)) * (config.vignette_intensity * 3.0);
+    // Kept above 0: `pow(0, y)` is not defined in WGSL.
+    let inside = max(clamp(1.0 - dot(d, d), 0.0, 1.0), 1e-6);
+    let factor = pow(inside, max(config.vignette_smoothness, 0.01) * 5.0);
+    let edge = vec3<f32>(config.vignette_r, config.vignette_g, config.vignette_b);
+    return c * mix(edge, vec3<f32>(1.0), factor);
+}
+
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     let hdr   = textureSample(hdr_tex,   hdr_sampler,   in.uv).rgb;
     let bloom = textureSample(bloom_tex, bloom_sampler, in.uv).rgb;
     let ao    = textureSample(ao_tex,    ao_sampler,    in.uv).r;
-    let combined = hdr * ao + bloom;
+    let combined = apply_vignette(hdr * ao + bloom, in.uv);
     // Graded only when a camera asked for it: with no `ColorGrading` the
     // branch is skipped on a uniform, and the frame is the tonemapped colour
     // exactly as before grading existed.
@@ -2828,6 +2849,8 @@ struct PostProcessConfig {
     ssao_enabled: u32, taa_enabled: u32, taa_history_blend: f32, taa_clamp_strength: f32,
     grade_enabled: u32, grade_contrast: f32, grade_saturation: f32, grade_lut_contribution: f32,
     grade_filter_r: f32, grade_filter_g: f32, grade_filter_b: f32, grade_lut_size: u32,
+    vignette_r: f32, vignette_g: f32, vignette_b: f32, vignette_intensity: f32,
+    vignette_smoothness: f32, _vignette_pad0: u32, _vignette_pad1: u32, _vignette_pad2: u32,
 }
 struct TaaCamera {
     inv_view_proj: mat4x4<f32>,
@@ -3016,6 +3039,19 @@ pub struct PostProcessConfigGpu {
     /// actually holds, never from the component, so a LUT that failed to
     /// load cannot be sampled as if it had.
     pub grade_lut_size: u32,
+    /// `Vignette::color`, red.
+    pub vignette_r: f32,
+    /// Green.
+    pub vignette_g: f32,
+    /// Blue.
+    pub vignette_b: f32,
+    /// See `Vignette::intensity`; 0, which is also absent or disabled, skips
+    /// the vignette.
+    pub vignette_intensity: f32,
+    /// See `Vignette::smoothness`.
+    pub vignette_smoothness: f32,
+    /// Rounds the uniform up to a multiple of 16 bytes.
+    pub _vignette_pad: [u32; 3],
 }
 
 /// Mirrors the WGSL `Dof` uniform.
@@ -7102,8 +7138,8 @@ mod tests {
 
     #[test]
     fn config_gpu_size() {
-        assert_eq!(std::mem::size_of::<PostProcessConfigGpu>(), 96);
-        assert_eq!(CONFIG_SIZE, 96);
+        assert_eq!(std::mem::size_of::<PostProcessConfigGpu>(), 128);
+        assert_eq!(CONFIG_SIZE, 128);
     }
 
     #[test]

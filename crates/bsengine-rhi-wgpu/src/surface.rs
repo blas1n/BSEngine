@@ -5139,6 +5139,8 @@ pub struct WgpuSurface {
     /// on the sixth and look the same in every pixel -- only the cost differs.
     /// Atomic because the capture takes `&self` and the surface is a Bevy resource.
     cube_face_passes: std::sync::atomic::AtomicU32,
+    /// See [`Self::set_vignette`].
+    vignette: Option<bsengine_core::Vignette>,
     /// See [`Self::last_color_grading`].
     last_color_grading: Option<bsengine_core::ColorGrading>,
     /// See [`Self::last_soft_shadows`].
@@ -6079,6 +6081,18 @@ impl WgpuSurface {
         id: u64,
     ) -> Option<Vec<(crate::particles::ParticleInstance, glam::Vec3)>> {
         self.gpu_particles.read_back(&self.device, &self.queue, id)
+    }
+
+    /// The vignette of the frames drawn from now on, `None` for none. State
+    /// on the surface, as the colour-grading LUT is, rather than one more
+    /// argument of `render_frame`.
+    pub fn set_vignette(&mut self, vignette: Option<bsengine_core::Vignette>) {
+        self.vignette = vignette;
+    }
+
+    /// The vignette last set.
+    pub fn vignette(&self) -> Option<bsengine_core::Vignette> {
+        self.vignette
     }
 
     /// Binds `source` as the colour-grading LUT, or unbinds it with `None`.
@@ -8033,6 +8047,7 @@ impl WgpuSurface {
             reflection_refresh: None,
             reflection_refreshes: 0,
             cube_face_passes: std::sync::atomic::AtomicU32::new(0),
+            vignette: None,
             last_color_grading: None,
             last_soft_shadows: bsengine_core::shadow_config::DEFAULT_SOFT_SHADOWS,
             last_ui_texts: Vec::new(),
@@ -10821,6 +10836,8 @@ impl WgpuSurface {
             let ao = ambient_occlusion.unwrap_or_default();
             let grade = color_grading.as_ref();
             let grade_filter = grade.map(|g| *g.color_filter).unwrap_or(Vec3::ONE);
+            let vignette = self.vignette.filter(|v| v.enabled);
+            let vignette_color = vignette.map(|v| *v.color).unwrap_or(Vec3::ZERO);
             let tonemap_mode = match tm.mode {
                 bsengine_core::ToneMappingMode::None => 0u32,
                 bsengine_core::ToneMappingMode::Reinhard => 1,
@@ -10861,6 +10878,12 @@ impl WgpuSurface {
                 // What the post pass holds, not what the component names:
                 // a LUT still loading, or refused, has size 0 and is skipped.
                 grade_lut_size: self.post_process.lut_size(),
+                vignette_r: vignette_color.x,
+                vignette_g: vignette_color.y,
+                vignette_b: vignette_color.z,
+                vignette_intensity: vignette.map(|v| v.intensity).unwrap_or(0.0),
+                vignette_smoothness: vignette.map(|v| v.smoothness).unwrap_or(0.0),
+                _vignette_pad: [0; 3],
             };
             self.last_color_grading = color_grading;
             self.post_process.update_config(&self.queue, pp_config);
